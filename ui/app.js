@@ -76,7 +76,8 @@ function msgEl(m, v) {
   d.dataset.ts = m.ts;
   const t = new Date(parseFloat(m.ts) * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
   const who = esc(S.names[m.user] || m.username || m.user || "app");
-  d.innerHTML = `<span class="who">${who}</span><span class="ts">${t}</span><div class="body">${render(m.text || "")}${m.edited ? ' <span class="edited">(edited)</span>' : ""}</div>`;
+  d.innerHTML = `<span class="who">${who}</span><span class="ts">${t}</span><div class="body">${render(m.text || "")}${m.edited ? ' <span class="edited" title="View edit history">(edited)</span>' : ""}</div>`;
+  d.querySelector(".edited")?.addEventListener("click", () => showHistory(v.channel, m));
   for (const f of m.files || []) d.append(fileEl(f));
   if (m.reactions?.length) d.append(reactionsEl(m, v));
   if (!v.thread && m.reply_count) {
@@ -308,7 +309,10 @@ function buildComposer(form, ctx) {
     const text = ta.value.trim(), c = ctx();
     if (!text || !c) return;
     ta.value = "";
-    try { await invoke("send", { channel: c.channel, text, threadTs: c.threadTs || null }); }
+    try {
+      await invoke("send", { channel: c.channel, text, threadTs: c.threadTs || null });
+      if (S.context && !c.threadTs && c.channel === S.current) { const cc = S.chans.find((x) => x.id === S.current); if (cc) open(cc); }   // back to live so you see your message
+    }
     catch (err) { ta.value = text; toast("Send failed: " + err); }
   });
   ta.addEventListener("paste", (e) => {
@@ -457,7 +461,7 @@ function markRead() {
   clearTimeout(markTimer);
   markTimer = setTimeout(() => {
     const ch = S.current;
-    if (!ch || !document.hasFocus() || !S.msgs.size) return;
+    if (!ch || S.context || !document.hasFocus() || !S.msgs.size) return;   // not at the real bottom while in a context view
     const box = $("messages");
     if (box.scrollHeight - box.scrollTop - box.clientHeight > 120) return;
     let ts = "";
@@ -485,9 +489,11 @@ listen("unread-state", ({ payload: { channel, unread } }) => {
   drawChannels();
 });
 
-async function open(c) {
+async function open(c, aroundTs) {
   closeThread();
   S.current = c.id; S.oldest = null; S.done = false; S.msgs = new Map(); S.unread.delete(c.id);
+  S.context = aroundTs ? { ts: aroundTs } : null;      // viewing a window around a search result, not the live bottom
+  $("context-bar").hidden = !aroundTs;
   invoke("set_current", { channel: c.id }).catch(() => {});
   $("chan-name").textContent = (c.is_dm ? "" : "# ") + c.label;
   drawChanMute();
@@ -504,14 +510,18 @@ async function loadMore(first) {
   S.loading = true;
   const ch = S.current, box = $("messages");
   try {
-    const page = await invoke("history", { channel: ch, before: S.oldest });
+    const around = first && S.context ? S.context.ts : null;
+    const page = around ? await invoke("history_around", { channel: ch, ts: around }) : await invoke("history", { channel: ch, before: S.oldest });
     if (ch !== S.current) return;
     if (!page.length) { S.done = true; return; }
     S.oldest = page[page.length - 1].ts;
     const prevH = box.scrollHeight, frag = document.createDocumentFragment(), v = mainView();
     for (const m of page.slice().reverse()) { S.msgs.set(m.ts, m); frag.append(msgEl(m, v)); }
     box.prepend(frag);
-    box.scrollTop = first ? box.scrollHeight : box.scrollTop + (box.scrollHeight - prevH);
+    if (around) {
+      const el = box.querySelector(`[data-ts="${around}"]`);
+      el ? flash(el) : toast("That message isn't available any more (it may have been deleted)", 5000);
+    } else box.scrollTop = first ? box.scrollHeight : box.scrollTop + (box.scrollHeight - prevH);
   } catch (e) { toast("Couldn't load messages: " + e); }
   finally { S.loading = false; }
 }
@@ -560,7 +570,7 @@ function onEvent(ev) {
     }
     if (ev.subtype !== "thread_broadcast") return;
   }
-  if (ev.channel === S.current) { appendMsg(mainView(), ev); markRead(); }
+  if (ev.channel === S.current) { if (!S.context) { appendMsg(mainView(), ev); markRead(); } }
   else if (ev.user !== S.me?.user_id && !isReply) {
     const mode = muteMode(ev.channel);
     if (mode === "all" || (mode === "mentions" && (mentionsMe(ev.text) || ev.brisk_keyword))) { S.unread.add(ev.channel); drawChannels(); }
@@ -587,6 +597,144 @@ listen("threads-changed", ({ payload }) => {
   const v = mainView();
   if (v) for (const m of v.map.values()) if (m.reply_count) paint(v, m.ts);   // refresh "new" markers
 });
+
+// ---------- links: open in the default browser ----------
+function openExternal(url) {
+  if (/^https?:\/\//i.test(url)) invoke("plugin:opener|open_url", { url }).catch((e) => toast("Couldn't open link: " + e));
+}
+document.addEventListener("click", (e) => {
+  const a = e.target.closest("a[href]");
+  if (a && /^https?:/i.test(a.href)) { e.preventDefault(); openExternal(a.href); }
+});
+
+function flash(el) {
+  el.scrollIntoView({ block: "center" });
+  el.classList.add("flash");
+  setTimeout(() => el.classList.remove("flash"), 2500);
+}
+
+// ---------- search (Slack's own search.messages, so its operators work) ----------
+const SR = { query: "", busy: false };
+const MARK = (h) => h.replace(/\uE000/g, "<mark>").replace(/\uE001/g, "</mark>");   // Slack wraps matches in private-use markers
+
+function openSearch(prefill) {
+  $("search").hidden = false;
+  document.querySelector("main").classList.add("searching");
+  const q = $("search-q");
+  if (prefill != null) q.value = prefill;
+  q.focus(); q.select();
+}
+function closeSearch() {
+  $("search").hidden = true;
+  document.querySelector("main").classList.remove("searching");
+}
+
+function hitEl(h) {
+  const d = document.createElement("div");
+  d.className = "hit";
+  const when = new Date(parseFloat(h.ts) * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
+  const who = esc(S.names[h.user] || h.username || h.user || "app");
+  d.innerHTML = `<div class="hit-head"><span class="hit-chan">${esc((h.is_dm ? "" : "#") + h.channel_label)}</span><span class="who">${who}</span><span class="ts">${esc(when)}</span>`
+    + (h.thread_ts ? '<span class="ts">· reply in thread</span>' : "")
+    + (h.known ? "" : '<span class="ts">· not a member — opens in your browser</span>')
+    + `</div><div class="body">${MARK(render(h.text || ""))}</div>`;
+  d.onclick = () => (h.known ? jumpToMessage(h.channel_id, h.ts, h.thread_ts) : openExternal(h.permalink));
+  return d;
+}
+
+async function runSearch(page = 1) {
+  const q = page === 1 ? $("search-q").value.trim() : SR.query;
+  if (!q || SR.busy) return;
+  SR.busy = true;
+  const list = $("search-results"), meta = $("search-meta");
+  if (page === 1) { list.textContent = ""; meta.textContent = "Searching…"; $("search-more").hidden = true; }
+  try {
+    const r = await invoke("search", { query: q, page, sort: $("search-sort").value });
+    SR.query = q;
+    const frag = document.createDocumentFragment();
+    for (const h of r.hits) frag.append(hitEl(h));
+    list.append(frag);
+    meta.textContent = r.total ? `${r.total.toLocaleString()} result${r.total === 1 ? "" : "s"}` : "No messages found.";
+    $("search-more").hidden = r.page >= r.pages;
+    $("search-more").dataset.page = r.page + 1;
+  } catch (e) {
+    meta.textContent = /missing_scope|not_allowed_token_type/.test(String(e))
+      ? "Search needs the search:read permission. Re-create the Slack app from slack/manifest.yaml (or add the scope) and re-install it."
+      : "Search failed: " + e;
+  } finally { SR.busy = false; }
+}
+
+async function jumpToMessage(channel, ts, threadTs) {
+  const c = S.chans.find((x) => x.id === channel);
+  if (!c) return toast("You're not a member of that conversation");
+  closeSearch();
+  $("filter").value = "";
+  const reply = threadTs && threadTs !== ts;
+  await open(c, reply ? threadTs : ts);           // for a reply, show its parent then open the thread
+  if (reply) {
+    await openThread({ ts: threadTs, thread_ts: threadTs });
+    const el = $("thread-msgs").querySelector(`[data-ts="${ts}"]`);
+    el ? flash(el) : toast("Couldn't find that reply in the thread");
+  }
+}
+
+$("open-search").onclick = () => openSearch();
+$("search-close").onclick = closeSearch;
+$("search-form").addEventListener("submit", (e) => { e.preventDefault(); runSearch(1); });
+$("search-more").onclick = () => runSearch(Number($("search-more").dataset.page) || 2);
+document.addEventListener("keydown", (e) => {   // Esc closes search wherever focus is (dialogs and menus handle their own Esc)
+  if (e.key === "Escape" && !$("search").hidden && $("ctx").hidden && !document.querySelector("dialog[open]")) closeSearch();
+});
+$("to-latest").onclick = () => { const c = S.chans.find((x) => x.id === S.current); if (c) open(c); };
+document.addEventListener("keydown", (e) => { if (e.ctrlKey && e.key.toLowerCase() === "g") { e.preventDefault(); openSearch(); } });
+
+// ---------- edit history (what Brisk saw; Slack doesn't expose past versions to apps) ----------
+function plainJs(t) {
+  return String(t)
+    .replace(/<@([UW][A-Z0-9]+)(?:\|[^>]*)?>/g, (_, id) => "@" + (S.names[id] || id))
+    .replace(/<!(channel|here|everyone)>/g, "@$1")
+    .replace(/<#C[A-Z0-9]+\|([^>]+)>/g, "#$1")
+    .replace(/<(https?:\/\/[^|>]+)\|([^>]+)>/g, "$2")
+    .replace(/<(https?:\/\/[^>]+)>/g, "$1")
+    .replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+}
+
+// Word-level diff (LCS): removed words struck through, added words highlighted.
+function diffHtml(a, b) {
+  const x = a.split(/(\s+)/), y = b.split(/(\s+)/), n = x.length, m = y.length;
+  if (n * m > 90000) return esc(b);                 // too big to diff cheaply: show the new text as is
+  const L = Array.from({ length: n + 1 }, () => new Uint16Array(m + 1));
+  for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) L[i][j] = x[i] === y[j] ? L[i + 1][j + 1] + 1 : Math.max(L[i + 1][j], L[i][j + 1]);
+  let i = 0, j = 0, out = "";
+  while (i < n && j < m) {
+    if (x[i] === y[j]) { out += esc(x[i]); i++; j++; }
+    else if (L[i + 1][j] >= L[i][j + 1]) out += `<del>${esc(x[i++])}</del>`;
+    else out += `<ins>${esc(y[j++])}</ins>`;
+  }
+  while (i < n) out += `<del>${esc(x[i++])}</del>`;
+  while (j < m) out += `<ins>${esc(y[j++])}</ins>`;
+  return out;
+}
+
+async function showHistory(channel, m) {
+  let versions;
+  try { versions = await invoke("edit_history", { channel, ts: m.ts }); }
+  catch (e) { return toast("Couldn't load edit history: " + e); }
+  versions = versions || [];
+  const when = (ts) => (ts ? new Date(parseFloat(ts) * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) : "");
+  const items = versions.map((v, i) => ({ label: i === 0 && v.at === m.ts ? "Original" : "Earlier version", at: v.at, text: plainJs(v.text) }));
+  items.push({ label: "Current", at: m.edited?.ts, text: plainJs(m.text || "") });
+  const list = $("history-list");
+  list.textContent = "";
+  for (let i = items.length - 1; i >= 0; i--) {            // newest first, each compared with the version before it
+    const it = items[i], box = document.createElement("div");
+    box.className = "ver";
+    box.innerHTML = `<div class="ver-head"><b>${it.label}</b> <span class="ts">${esc(when(it.at))}</span></div><div class="body">${i > 0 ? diffHtml(items[i - 1].text, it.text) : esc(it.text)}</div>`;
+    list.append(box);
+  }
+  $("history-note").hidden = versions.length > 0;
+  $("history").showModal();
+}
 
 // ---------- keyword alerts + do-not-disturb (local to Brisk) ----------
 const DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];

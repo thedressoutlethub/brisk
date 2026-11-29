@@ -22,15 +22,27 @@
 <section id="main" hidden>
   <aside id="sidebar">
     <header><strong id="team">…</strong>
-      <span><button id="dnd" class="side-btn" title="Pause notifications">🌙</button><button id="open-settings" class="side-btn" title="Settings">⚙</button><button id="mute" class="side-btn" title="Desktop notifications">🔔</button><button id="signout" class="side-btn" title="Sign out">⎋</button></span>
+      <span><button id="open-search" class="side-btn" title="Search messages (Ctrl+G)">🔍</button><button id="dnd" class="side-btn" title="Pause notifications">🌙</button><button id="open-settings" class="side-btn" title="Settings">⚙</button><button id="mute" class="side-btn" title="Desktop notifications">🔔</button><button id="signout" class="side-btn" title="Sign out">⎋</button></span>
     </header>
     <input id="filter" placeholder="Jump to… (Ctrl+K)" autocomplete="off">
     <nav id="channels"></nav>
   </aside>
   <main>
     <header id="chan-title"><span id="chan-name">Select a conversation</span><button id="chan-mute" class="ico" hidden></button></header>
+    <div id="context-bar" hidden>Showing messages around a search result <button id="to-latest" type="button">Jump to latest</button></div>
     <div id="messages"></div>
     <form id="composer" class="composer" hidden></form>
+    <section id="search" hidden>
+      <form id="search-form">
+        <input id="search-q" placeholder="Search messages — try: refund from:@ann in:#ops has:link before:2026-01-01" autocomplete="off" spellcheck="false">
+        <select id="search-sort" title="Sort"><option value="score">Best match</option><option value="timestamp">Newest first</option></select>
+        <button type="submit">Search</button>
+        <button type="button" id="search-close" class="ico" title="Close (Esc)">✕</button>
+      </form>
+      <div id="search-meta" class="hint">Uses Slack's own search, including its operators (from:, in:, has:, before:, after:, on:).</div>
+      <div id="search-results"></div>
+      <button id="search-more" type="button" hidden>Load more results</button>
+    </section>
   </main>
   <aside id="thread" hidden>
     <header><strong>Thread</strong><button id="thread-close" class="ico" title="Close">✕</button></header>
@@ -38,6 +50,14 @@
     <form id="thread-composer" class="composer"></form>
   </aside>
 </section>
+
+<dialog id="history">
+  <form method="dialog">
+    <header><h2>Edit history</h2><button class="ico" value="close" title="Close">✕</button></header>
+    <p id="history-note" class="hint" hidden>Brisk has no earlier versions of this message. Slack doesn't share edit history with apps, so Brisk only keeps edits it saw happen (while it was running) or noticed when it reloaded a channel.</p>
+    <div id="history-list"></div>
+  </form>
+</dialog>
 
 <dialog id="settings">
   <form method="dialog" id="settings-form">

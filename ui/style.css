@@ -99,3 +99,32 @@ dialog#settings::backdrop{background:#0008}
 .day{width:30px;height:30px;padding:0;border-radius:50%;background:#8882;color:inherit}
 .day.on{background:var(--sel);color:#fff}
 #ctx button{white-space:nowrap}
+
+/* search, context view, edit history */
+main.searching>#chan-title,main.searching>#messages,main.searching>#composer,main.searching>#context-bar{display:none}
+#search{display:flex;flex-direction:column;flex:1;min-height:0;padding:12px 16px 0}
+#search-form{display:flex;gap:8px;align-items:center}
+#search-form input{flex:1;padding:8px 10px;border:1px solid var(--line);border-radius:6px;background:transparent;color:inherit;font:inherit}
+#search-form select{padding:7px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:inherit;font:inherit}
+#search-meta{margin:8px 0}
+#search-results{flex:1;overflow:auto}
+#search-more{margin:10px auto 14px;display:block}
+.hit{padding:8px 10px;border-radius:6px;cursor:pointer;border-bottom:1px solid var(--line)}
+.hit:hover{background:#8881}
+.hit-head{display:flex;gap:8px;align-items:baseline;flex-wrap:wrap;font-size:13px}
+.hit-chan{font-weight:700;color:var(--sel)}
+mark{background:#ffd54a66;color:inherit;border-radius:2px;padding:0 1px}
+#context-bar{padding:6px 16px;background:#1d9bd122;border-bottom:1px solid var(--line);font-size:13px;display:flex;gap:10px;align-items:center}
+#context-bar button{padding:2px 10px}
+.msg.flash{animation:flash 2.5s ease-out}
+@keyframes flash{0%,60%{background:#ffd54a55}100%{background:transparent}}
+.edited{cursor:pointer}.edited:hover{text-decoration:underline}
+dialog#history{border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--fg);width:min(560px,92vw);padding:18px 22px;max-height:85vh;overflow:auto}
+dialog#history::backdrop{background:#0008}
+#history header{display:flex;justify-content:space-between;align-items:center}
+#history h2{margin:0;font-size:18px}
+.ver{padding:8px 0;border-bottom:1px solid var(--line)}
+.ver:last-child{border-bottom:0}
+.ver .body{white-space:pre-wrap;word-break:break-word}
+ins{background:#2eb67d33;text-decoration:none;border-radius:2px}
+del{background:#e01e5a22;color:var(--mute)}

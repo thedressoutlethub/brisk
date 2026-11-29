@@ -1,5 +1,5 @@
 use crate::{error::*, types::*};
-use serde::de::DeserializeOwned;
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{collections::HashMap, time::Duration};
 
@@ -11,9 +11,23 @@ pub struct Client {
     base: String,
 }
 
-enum Body<'a> {
-    Json(&'a Value),
-    Form(&'a [(&'a str, String)]),
+/// Slack accepts form-encoded bodies on every method, but JSON only on some (several read
+/// methods such as conversations.history and search.messages are form-only). So everything is sent
+/// as a form; arrays/objects become JSON-encoded strings, as Slack documents.
+fn to_form(v: &Value) -> Vec<(String, String)> {
+    let Some(obj) = v.as_object() else { return vec![] };
+    obj.iter()
+        .filter(|(_, val)| !val.is_null())
+        .map(|(k, val)| {
+            let s = match val {
+                Value::String(s) => s.clone(),
+                Value::Bool(b) => b.to_string(),
+                Value::Number(n) => n.to_string(),
+                other => other.to_string(),
+            };
+            (k.clone(), s)
+        })
+        .collect()
 }
 
 const BULK_TIMEOUT: Duration = Duration::from_secs(600);
@@ -31,14 +45,15 @@ impl Client {
     }
 
     /// Calls a method, retrying once on 429 per Retry-After.
-    async fn request(&self, method: &str, body: Body<'_>) -> Result<Value> {
+    async fn request(&self, method: &str, form: Vec<(String, String)>) -> Result<Value> {
         for attempt in 0..2 {
-            let rb = self.http.post(format!("{}/{}", self.base, method)).bearer_auth(&self.token);
-            let rb = match &body {
-                Body::Json(v) => rb.json(v),
-                Body::Form(f) => rb.form(f),
-            };
-            let resp = rb.send().await?;
+            let resp = self
+                .http
+                .post(format!("{}/{}", self.base, method))
+                .bearer_auth(&self.token)
+                .form(&form)
+                .send()
+                .await?;
             if resp.status() == 429 {
                 let secs = resp
                     .headers()
@@ -62,7 +77,7 @@ impl Client {
     }
 
     pub async fn call(&self, method: &str, body: Value) -> Result<Value> {
-        self.request(method, Body::Json(&body)).await
+        self.request(method, to_form(&body)).await
     }
 
     fn pick<T: DeserializeOwned>(v: &Value, key: &str) -> Result<Vec<T>> {
@@ -94,12 +109,48 @@ impl Client {
 
     /// Newest-first page. `latest` (exclusive) pages backwards through history.
     pub async fn history(&self, channel: &str, limit: u32, latest: Option<&str>) -> Result<Vec<Message>> {
+        self.history_range(channel, limit, None, latest, false).await
+    }
+
+    /// Newest-first messages within (`oldest`, `latest`); `inclusive` includes the bounds.
+    pub async fn history_range(
+        &self,
+        channel: &str,
+        limit: u32,
+        oldest: Option<&str>,
+        latest: Option<&str>,
+        inclusive: bool,
+    ) -> Result<Vec<Message>> {
         let mut b = json!({"channel":channel,"limit":limit});
+        if let Some(o) = oldest {
+            b["oldest"] = o.into();
+        }
         if let Some(l) = latest {
             b["latest"] = l.into();
-            b["inclusive"] = false.into();
+        }
+        if oldest.is_some() || latest.is_some() {
+            b["inclusive"] = inclusive.into();
         }
         Self::pick(&self.call("conversations.history", b).await?, "messages")
+    }
+
+    /// Messages around `ts`: up to 25 older (including `ts`), then up to 50 newer within 3 hours.
+    /// Newest-first, like `history`. Newer messages beyond the window are left out on purpose.
+    pub async fn history_around(&self, channel: &str, ts: &str) -> Result<Vec<Message>> {
+        let older = self.history_range(channel, 25, None, Some(ts), true).await?;
+        let upper = ts.split('.').next().and_then(|s| s.parse::<u64>().ok()).map(|s| format!("{}.000000", s + 3 * 3600));
+        let mut newer = self.history_range(channel, 50, Some(ts), upper.as_deref(), false).await?;
+        newer.extend(older);
+        Ok(newer)
+    }
+
+    /// Slack's own search (search.messages), so its operators work: in:#chan from:@name has:link before:date.
+    pub async fn search(&self, query: &str, page: u32, sort: &str) -> Result<SearchPage> {
+        let sort = if sort == "timestamp" { "timestamp" } else { "score" };
+        let v = self
+            .call("search.messages", json!({"query":query,"count":20,"page":page.max(1),"sort":sort,"sort_dir":"desc","highlight":true}))
+            .await?;
+        Ok(parse_search(&v))
     }
 
     /// A thread, oldest first, parent included. Capped at 5 pages (1000 replies).
@@ -187,8 +238,7 @@ impl Client {
         comment: Option<&str>,
         thread_ts: Option<&str>,
     ) -> Result<()> {
-        let form = [("filename", filename.to_string()), ("length", bytes.len().to_string())];
-        let v = self.request("files.getUploadURLExternal", Body::Form(&form)).await?;
+        let v = self.call("files.getUploadURLExternal", json!({"filename":filename,"length":bytes.len()})).await?;
         let (url, id) = match (v["upload_url"].as_str(), v["file_id"].as_str()) {
             (Some(u), Some(i)) => (u.to_string(), i.to_string()),
             _ => return Err(Error::Slack("missing upload_url".into())),
@@ -226,6 +276,76 @@ impl Client {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SearchHit {
+    pub channel_id: String,
+    pub channel_name: String,
+    pub is_im: bool,
+    pub is_mpim: bool,
+    pub is_private: bool,
+    pub user: Option<String>,
+    pub username: Option<String>,
+    pub ts: String,
+    /// with Slack's highlight markers (U+E000 / U+E001) around matched terms
+    pub text: String,
+    pub permalink: String,
+    /// set when the hit is a reply inside a thread
+    pub thread_ts: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SearchPage {
+    pub total: u64,
+    pub page: u64,
+    pub pages: u64,
+    pub hits: Vec<SearchHit>,
+}
+
+/// Slack permalinks to thread replies carry `?thread_ts=...`.
+pub fn thread_ts_from_permalink(url: &str) -> Option<String> {
+    reqwest::Url::parse(url).ok()?.query_pairs().find(|(k, _)| k == "thread_ts").map(|(_, v)| v.into_owned())
+}
+
+pub fn parse_search(v: &Value) -> SearchPage {
+    let m = &v["messages"];
+    let hits = m["matches"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| {
+                    let ts = x["ts"].as_str()?;
+                    let c = &x["channel"];
+                    let permalink = x["permalink"].as_str().unwrap_or("");
+                    Some(SearchHit {
+                        channel_id: c["id"].as_str()?.into(),
+                        channel_name: c["name"].as_str().unwrap_or("").into(),
+                        is_im: c["is_im"].as_bool().unwrap_or(false),
+                        is_mpim: c["is_mpim"].as_bool().unwrap_or(false),
+                        is_private: c["is_private"].as_bool().unwrap_or(false),
+                        user: x["user"].as_str().map(Into::into),
+                        username: x["username"].as_str().map(Into::into),
+                        ts: ts.into(),
+                        text: x["text"].as_str().unwrap_or("").into(),
+                        permalink: permalink.into(),
+                        thread_ts: x["thread_ts"]
+                            .as_str()
+                            .map(Into::into)
+                            .or_else(|| thread_ts_from_permalink(permalink))
+                            .filter(|t| t != ts),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let p = &m["paging"];
+    SearchPage {
+        total: p["total"].as_u64().or_else(|| m["total"].as_u64()).unwrap_or(0),
+        page: p["page"].as_u64().unwrap_or(1),
+        pages: p["pages"].as_u64().unwrap_or(1),
+        hits,
+    }
+}
+
 /// Reads unread state from a `conversations.info` channel object. Prefers Slack's own
 /// counters, falling back to comparing the newest message against the read cursor.
 pub fn parse_unread(c: &Value) -> bool {
@@ -242,6 +362,70 @@ pub fn parse_unread(c: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn form_encoding_stringifies_values_and_skips_nulls() {
+        let f: std::collections::HashMap<_, _> =
+            to_form(&json!({"a":"x","n":5,"b":true,"skip":null,"files":[{"id":"F1"}]})).into_iter().collect();
+        assert_eq!((f["a"].as_str(), f["n"].as_str(), f["b"].as_str()), ("x", "5", "true"));
+        assert!(!f.contains_key("skip"));
+        assert_eq!(f["files"], r#"[{"id":"F1"}]"#, "nested values become JSON strings");
+    }
+
+    #[test]
+    fn search_results_parse() {
+        let v = json!({"ok":true,"messages":{"total":41,"paging":{"count":20,"total":41,"page":2,"pages":3},"matches":[
+          {"ts":"1700000002.000100","text":"a \u{e000}refund\u{e001} request","user":"U1","username":"ann",
+           "permalink":"https://x.slack.com/archives/C1/p1700000002000100?thread_ts=1700000001.000100&cid=C1",
+           "channel":{"id":"C1","name":"ops","is_private":false,"is_im":false}},
+          {"ts":"5.0","text":"dm","channel":{"id":"D1","name":"U9","is_im":true},"permalink":"https://x.slack.com/archives/D1/p5"},
+          {"text":"malformed, no ts","channel":{"id":"C2"}}]}});
+        let p = parse_search(&v);
+        assert_eq!((p.total, p.page, p.pages, p.hits.len()), (41, 2, 3, 2), "malformed entries are skipped");
+        assert_eq!(p.hits[0].thread_ts.as_deref(), Some("1700000001.000100"), "reply detected from permalink");
+        assert!(p.hits[0].text.contains('\u{e000}'));
+        assert!(p.hits[1].is_im && p.hits[1].thread_ts.is_none());
+        assert_eq!(parse_search(&json!({"ok":true})).hits.len(), 0);
+    }
+
+    #[test]
+    fn thread_ts_ignores_top_level_posts() {
+        let v = json!({"messages":{"matches":[{"ts":"1.0","permalink":"https://x.slack.com/archives/C1/p1?thread_ts=1.0","channel":{"id":"C1"}}]}});
+        assert!(parse_search(&v).hits[0].thread_ts.is_none(), "thread_ts == ts means it's the parent");
+    }
+
+    /// Spins up a one-shot HTTP server and returns what the client actually put on the wire.
+    #[tokio::test]
+    async fn requests_are_form_encoded_with_bearer_auth() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let mut got = String::new();
+            loop {
+                let n = sock.read(&mut buf).await.unwrap();
+                got.push_str(&String::from_utf8_lossy(&buf[..n]));
+                let (head, body) = got.split_once("\r\n\r\n").unwrap_or((&got, ""));
+                let want = head.to_lowercase().split("content-length: ").nth(1).and_then(|r| r.split("\r\n").next()?.trim().parse::<usize>().ok()).unwrap_or(0);
+                if body.len() >= want { break; }
+            }
+            let body = r#"{"ok":true,"messages":[]}"#;
+            sock.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", body.len(), body).as_bytes()).await.unwrap();
+            got
+        });
+        let c = Client::with_base("xoxp-secret", format!("http://127.0.0.1:{port}"));
+        c.history_range("C1", 25, Some("1.0"), Some("2.0"), true).await.unwrap();
+        let req = server.await.unwrap().to_lowercase();
+        assert!(req.starts_with("post /conversations.history"), "{req}");
+        assert!(req.contains("content-type: application/x-www-form-urlencoded"), "{req}");
+        assert!(req.contains("authorization: bearer xoxp-secret"), "{req}");
+        let body = req.split("\r\n\r\n").nth(1).unwrap();
+        for part in ["channel=c1", "limit=25", "oldest=1.0", "latest=2.0", "inclusive=true"] {
+            assert!(body.contains(part), "missing {part} in {body}");
+        }
+    }
 
     #[test]
     fn unread_from_counters() {

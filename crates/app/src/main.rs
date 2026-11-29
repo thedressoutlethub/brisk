@@ -1,6 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use brisk_core::{api::Client, cache::Cache, socket, types::*};
+use brisk_core::{
+    api::{Client, SearchHit},
+    cache::{Cache, Version},
+    socket,
+    types::*,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -610,7 +615,8 @@ fn handle_event(app: &AppHandle, s: &Arc<Session>, muted: &Arc<AtomicBool>, ev: 
             }
             Some("message_changed") => {
                 if let Ok(m) = serde_json::from_value::<Message>(ev["message"].clone()) {
-                    let _ = s.cache.lock().unwrap().put_messages(ch, &[m]);
+                    let prev = serde_json::from_value::<Message>(ev["previous_message"].clone()).ok();
+                    let _ = s.cache.lock().unwrap().put_tracked(ch, &[m], prev.as_ref());
                 }
             }
             Some("message_deleted") => {
@@ -783,7 +789,8 @@ async fn history(state: State<'_, AppState>, channel: String, before: Option<Str
         }
     }
     let fresh = s.client.history(&channel, N, before.as_deref()).await.map_err(err)?;
-    s.cache.lock().unwrap().put_messages(&channel, &fresh).map_err(err)?;
+    // tracked: a text change since we last stored a message is recorded as an edit
+    s.cache.lock().unwrap().put_tracked(&channel, &fresh, None).map_err(err)?;
     Ok(fresh)
 }
 
@@ -812,8 +819,8 @@ async fn edit_message(state: State<'_, AppState>, channel: String, ts: String, t
     let mut cache = s.cache.lock().unwrap();
     if let Ok(Some(mut m)) = cache.get(&channel, &ts) {
         m.text = text;
-        m.edited = Some(json!({ "user": s.me }));
-        let _ = cache.put_messages(&channel, &[m]);
+        m.edited = Some(json!({ "user": s.me, "ts": unix_ts() }));
+        let _ = cache.put_tracked(&channel, &[m], None); // keeps the old text as an earlier version
     }
     Ok(())
 }
@@ -824,6 +831,64 @@ async fn delete_message(state: State<'_, AppState>, channel: String, ts: String)
     s.client.delete(&channel, &ts).await.map_err(err)?;
     let _ = s.cache.lock().unwrap().delete(&channel, &ts);
     Ok(())
+}
+
+fn unix_ts() -> String {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()).to_string()
+}
+
+// ---------- search + edit history ----------
+
+/// (label, is_dm) for a search hit: prefer what we know about the conversation, else derive it.
+fn hit_label(hit: &SearchHit, chans: &HashMap<String, (String, bool)>, users: &HashMap<String, String>) -> (String, bool) {
+    if let Some((l, dm)) = chans.get(&hit.channel_id) {
+        return (l.clone(), *dm);
+    }
+    if hit.is_im {
+        return (users.get(&hit.channel_name).cloned().unwrap_or_else(|| "Direct message".into()), true);
+    }
+    if hit.is_mpim {
+        return (mpim_label(&hit.channel_name), true);
+    }
+    (hit.channel_name.clone(), false)
+}
+
+/// Slack's own message search (needs the `search:read` user scope). `known` says whether we can open
+/// the conversation in Brisk; public channels you haven't joined can be searched but not opened.
+#[tauri::command]
+async fn search(state: State<'_, AppState>, query: String, page: u32, sort: String) -> Result<Value, String> {
+    let s = session(&state).await?;
+    let r = s.client.search(query.trim(), page, &sort).await.map_err(err)?;
+    let (chans, users) = (s.chans.lock().unwrap().clone(), s.users.lock().unwrap().clone());
+    let hits: Vec<Value> = r
+        .hits
+        .iter()
+        .map(|h| {
+            let (label, is_dm) = hit_label(h, &chans, &users);
+            let mut v = serde_json::to_value(h).unwrap_or_default();
+            v["channel_label"] = json!(label);
+            v["is_dm"] = json!(is_dm);
+            v["known"] = json!(chans.contains_key(&h.channel_id));
+            v
+        })
+        .collect();
+    Ok(json!({ "total": r.total, "page": r.page, "pages": r.pages, "hits": hits }))
+}
+
+/// A window of messages around `ts` (for jumping to a search result), newest first.
+#[tauri::command]
+async fn history_around(state: State<'_, AppState>, channel: String, ts: String) -> Result<Vec<Message>, String> {
+    let s = session(&state).await?;
+    let msgs = s.client.history_around(&channel, &ts).await.map_err(err)?;
+    s.cache.lock().unwrap().put_tracked(&channel, &msgs, None).map_err(err)?;
+    Ok(msgs)
+}
+
+/// Earlier versions of an edited message, oldest first. Slack doesn't expose these to apps, so this is
+/// only what Brisk saw: edits while it was running, or changes it noticed when reloading a channel.
+#[tauri::command]
+async fn edit_history(state: State<'_, AppState>, channel: String, ts: String) -> Result<Vec<Version>, String> {
+    session(&state).await?.cache.lock().unwrap().versions(&channel, &ts).map_err(err)
 }
 
 // ---------- read state ----------
@@ -972,6 +1037,7 @@ async fn download_file(app: AppHandle, state: State<'_, AppState>, url: String, 
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_opener::init())
         .manage(AppState::default())
         .setup(|app| {
             let show = MenuItem::with_id(app, "show", "Show Brisk", true, None::<&str>)?;
@@ -1004,7 +1070,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             has_tokens, save_tokens, sign_out, connect, set_muted, set_current, conversations, history,
-            replies, send, react, get_settings, save_settings, mute_modes, set_channel_mute, unread_threads, mark_thread_read, set_viewing_thread, edit_message, delete_message, mark_read, refresh_unread, set_unread,
+            replies, send, react, search, history_around, edit_history, get_settings, save_settings, mute_modes, set_channel_mute, unread_threads, mark_thread_read, set_viewing_thread, edit_message, delete_message, mark_read, refresh_unread, set_unread,
             user_names, emoji_list, upload, fetch_file, download_file
         ])
         .run(tauri::generate_context!())
@@ -1027,6 +1093,20 @@ mod tests {
         assert_eq!(pct_decode("my%20file%C3%A9.png"), "my fileé.png");
         assert_eq!(pct_decode("100%"), "100%");
         assert_eq!(pct_decode("%zz"), "%zz");
+    }
+
+    #[test]
+    fn search_hit_labels() {
+        let chans = HashMap::from([("C1".to_string(), ("ops".to_string(), false))]);
+        let users = HashMap::from([("U9".to_string(), "Ann".to_string())]);
+        let hit = |id: &str, name: &str, im: bool, mpim: bool| SearchHit {
+            channel_id: id.into(), channel_name: name.into(), is_im: im, is_mpim: mpim, ..Default::default()
+        };
+        assert_eq!(hit_label(&hit("C1", "stale", false, false), &chans, &users), ("ops".into(), false), "known conversation wins");
+        assert_eq!(hit_label(&hit("D1", "U9", true, false), &chans, &users), ("Ann".into(), true), "IM name is a user id");
+        assert_eq!(hit_label(&hit("D2", "U404", true, false), &chans, &users), ("Direct message".into(), true));
+        assert_eq!(hit_label(&hit("G1", "mpdm-a--b-1", false, true), &chans, &users), ("a, b".into(), true));
+        assert_eq!(hit_label(&hit("C7", "public-unjoined", false, false), &chans, &users), ("public-unjoined".into(), false));
     }
 
     #[test]
