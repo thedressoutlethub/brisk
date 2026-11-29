@@ -82,10 +82,12 @@ impl Client {
         }
     }
 
-    pub async fn history(&self, channel: &str, limit: u32, oldest: Option<&str>) -> Result<Vec<Message>> {
+    /// Newest-first page. `latest` (exclusive) pages backwards through history.
+    pub async fn history(&self, channel: &str, limit: u32, latest: Option<&str>) -> Result<Vec<Message>> {
         let mut b = json!({"channel":channel,"limit":limit});
-        if let Some(o) = oldest {
-            b["oldest"] = o.into();
+        if let Some(l) = latest {
+            b["latest"] = l.into();
+            b["inclusive"] = false.into();
         }
         Self::pick(&self.call("conversations.history", b).await?, "messages")
     }

@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Brisk</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<section id="setup" hidden>
+  <form id="setup-form">
+    <h1>Connect to Slack</h1>
+    <p>Create the Brisk app from <code>slack/manifest.yaml</code>, then paste its two tokens.
+       They are stored in Windows Credential Manager.</p>
+    <label>User OAuth token <input id="tok-user" placeholder="xoxp-…" autocomplete="off" spellcheck="false"></label>
+    <label>App-level token <input id="tok-app" placeholder="xapp-…" autocomplete="off" spellcheck="false"></label>
+    <button type="submit">Connect</button>
+    <p id="setup-error" class="error"></p>
+  </form>
+</section>
+
+<section id="main" hidden>
+  <aside id="sidebar">
+    <header><strong id="team">…</strong><button id="signout" title="Sign out">⎋</button></header>
+    <input id="filter" placeholder="Jump to… (Ctrl+K)" autocomplete="off">
+    <nav id="channels"></nav>
+  </aside>
+  <main>
+    <header id="chan-title">Select a conversation</header>
+    <div id="messages"></div>
+    <form id="composer" hidden>
+      <textarea id="input" rows="1" placeholder="Message"></textarea>
+    </form>
+  </main>
+</section>
+<script src="app.js"></script>
+</body>
+</html>

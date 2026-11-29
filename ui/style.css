@@ -1,0 +1,30 @@
+:root{--bg:#fff;--side:#3f0e40;--side-fg:#cfc3cf;--sel:#1164a3;--fg:#1d1c1d;--mute:#616061;--line:#ddd;color-scheme:light dark}
+@media (prefers-color-scheme:dark){:root{--bg:#1a1d21;--fg:#d1d2d3;--mute:#9a9b9e;--line:#35383d;--side:#19171d}}
+*{box-sizing:border-box}
+body{margin:0;height:100vh;font:15px/1.4 "Segoe UI",system-ui,sans-serif;background:var(--bg);color:var(--fg)}
+[hidden]{display:none!important}
+#setup{height:100%;display:grid;place-items:center}
+#setup-form{width:min(460px,90vw);display:grid;gap:12px}
+#setup-form input,#filter,#input{width:100%;padding:8px 10px;border:1px solid var(--line);border-radius:6px;background:transparent;color:inherit;font:inherit}
+#setup-form label{display:grid;gap:4px;font-size:13px;color:var(--mute)}
+button{padding:8px 14px;border:0;border-radius:6px;background:var(--sel);color:#fff;font:inherit;cursor:pointer}
+.error{color:#e01e5a;min-height:1.2em}
+#main{height:100%;display:grid;grid-template-columns:250px 1fr}
+#sidebar{background:var(--side);color:var(--side-fg);display:flex;flex-direction:column;min-height:0}
+#sidebar header{display:flex;justify-content:space-between;align-items:center;padding:12px;color:#fff}
+#signout{background:none;padding:2px 6px;color:var(--side-fg)}
+#filter{margin:0 10px 8px;width:calc(100% - 20px);border-color:#ffffff30;color:#fff}
+#channels{overflow:auto;flex:1;padding-bottom:10px}
+.ch{padding:3px 14px;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ch:hover{background:#ffffff14}.ch.sel{background:var(--sel);color:#fff}.ch.unread{color:#fff;font-weight:700}
+.sect{padding:10px 14px 2px;font-size:12px;text-transform:uppercase;letter-spacing:.05em;opacity:.7}
+main{display:flex;flex-direction:column;min-height:0;min-width:0}
+#chan-title{padding:12px 16px;font-weight:700;border-bottom:1px solid var(--line)}
+#messages{flex:1;overflow:auto;padding:8px 16px;overflow-anchor:none}
+.msg{padding:4px 0;content-visibility:auto;contain-intrinsic-size:auto 44px}
+.msg .who{font-weight:700;margin-right:8px}.msg .ts{color:var(--mute);font-size:12px}
+.msg .body{white-space:pre-wrap;word-break:break-word}
+.msg code{background:#8881;padding:1px 4px;border-radius:3px}
+.msg a{color:#1d9bd1}.mention{background:#1d9bd122;color:#1d9bd1;border-radius:3px;padding:0 2px}
+#composer{padding:0 16px 16px}
+#input{resize:none;max-height:200px}
