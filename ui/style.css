@@ -73,3 +73,8 @@ textarea.edit{width:100%;padding:6px 8px;border:1px solid var(--sel);border-radi
 #ctx{position:fixed;z-index:15;min-width:170px;background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px;box-shadow:0 4px 16px #0004}
 #ctx button{display:block;width:100%;text-align:left;background:none;color:inherit;padding:6px 10px}
 #ctx button:hover{background:#8882}
+
+/* mentions-only mute, unread threads */
+.ch.mentions{opacity:.8}
+.ch.thread{font-size:13px}
+.replies.unread{font-weight:700}

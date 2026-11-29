@@ -1,9 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use brisk_core::{api::Client, cache::Cache, socket, types::*};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering::Relaxed},
@@ -34,9 +35,17 @@ struct Session {
     chans: Mutex<HashMap<String, (String, bool)>>,
     /// channel the user is looking at (for notification suppression)
     current: Mutex<String>,
-    /// channels muted in Brisk (Slack's API can't see or set mute), persisted per workspace
-    muted_chans: Mutex<HashSet<String>>,
-    muted_path: PathBuf,
+    /// per-channel mute mode: "muted" | "mentions" (absent = notify for everything).
+    /// Local to Brisk (Slack's API can't see or set mute), persisted per workspace.
+    mute: Mutex<HashMap<String, String>>,
+    mute_path: PathBuf,
+    /// followed threads with unread replies. Local to Brisk: Slack has no public thread-read API.
+    threads: Mutex<Vec<ThreadUnread>>,
+    threads_path: PathBuf,
+    /// "channel|thread_ts" -> do we follow it (we wrote or started it, or were mentioned in it)
+    following: Mutex<HashMap<String, bool>>,
+    /// the thread panel the user has open, so replies they're looking at don't count as unread
+    viewing_thread: Mutex<Option<(String, String)>>,
     /// guards the background unread scan so only one runs at a time
     scanning: AtomicBool,
 }
@@ -83,27 +92,188 @@ fn sign_out() -> Result<(), String> {
 
 // ---------- per-channel mute ----------
 
-fn load_muted(path: &Path) -> HashSet<String> {
+const MODES: [&str; 2] = ["muted", "mentions"];
+
+fn load_json<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
     std::fs::read_to_string(path).ok().and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default()
 }
 
-fn save_muted(path: &Path, set: &HashSet<String>) -> std::io::Result<()> {
-    let mut v: Vec<_> = set.iter().collect();
-    v.sort();
-    std::fs::write(path, serde_json::to_string(&v).unwrap_or_else(|_| "[]".into()))
+fn save_json<T: Serialize>(path: &Path, v: &T) -> std::io::Result<()> {
+    match serde_json::to_string(v) {
+        Ok(j) => std::fs::write(path, j),
+        Err(e) => Err(std::io::Error::other(e)),
+    }
+}
+
+/// Reads the mute file. The first version stored a bare list of muted ids; that migrates to "muted".
+fn load_mutes(path: &Path) -> HashMap<String, String> {
+    match std::fs::read_to_string(path).ok().and_then(|j| serde_json::from_str::<Value>(&j).ok()) {
+        Some(Value::Array(a)) => a.into_iter().filter_map(|v| v.as_str().map(|s| (s.to_string(), "muted".to_string()))).collect(),
+        Some(Value::Object(o)) => o
+            .into_iter()
+            .filter_map(|(k, v)| v.as_str().filter(|m| MODES.contains(m)).map(|m| (k, m.to_string())))
+            .collect(),
+        _ => HashMap::new(),
+    }
 }
 
 #[tauri::command]
-async fn muted_channels(state: State<'_, AppState>) -> Result<Vec<String>, String> {
-    Ok(session(&state).await?.muted_chans.lock().unwrap().iter().cloned().collect())
+async fn mute_modes(state: State<'_, AppState>) -> Result<HashMap<String, String>, String> {
+    Ok(session(&state).await?.mute.lock().unwrap().clone())
 }
 
+/// mode: "all" (default), "mentions" (only @you notifies/badges) or "muted".
 #[tauri::command]
-async fn set_channel_muted(state: State<'_, AppState>, channel: String, muted: bool) -> Result<(), String> {
+async fn set_channel_mute(state: State<'_, AppState>, channel: String, mode: String) -> Result<(), String> {
+    if mode != "all" && !MODES.contains(&mode.as_str()) {
+        return Err(format!("unknown mute mode: {mode}"));
+    }
     let s = session(&state).await?;
-    let mut set = s.muted_chans.lock().unwrap();
-    if muted { set.insert(channel); } else { set.remove(&channel); }
-    save_muted(&s.muted_path, &set).map_err(err)
+    let mut map = s.mute.lock().unwrap();
+    if mode == "all" { map.remove(&channel); } else { map.insert(channel, mode); }
+    save_json(&s.mute_path, &*map).map_err(err)
+}
+
+// ---------- followed threads ----------
+
+const THREAD_CAP: usize = 200;
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct ThreadUnread {
+    channel: String,
+    thread_ts: String,
+    snippet: String,
+    count: u32,
+    last_ts: String,
+}
+
+/// A thread is followed if we started it, replied in it, or were @mentioned in it.
+fn is_following(msgs: &[Message], me: &str) -> bool {
+    let tag = format!("<@{me}>");
+    msgs.iter().any(|m| m.user.as_deref() == Some(me) || m.text.contains(&tag))
+}
+
+fn upsert_thread(list: &mut Vec<ThreadUnread>, channel: &str, thread_ts: &str, snippet: &str, reply_ts: &str) {
+    if let Some(t) = list.iter_mut().find(|t| t.channel == channel && t.thread_ts == thread_ts) {
+        t.count += 1;
+        t.last_ts = reply_ts.into();
+        return;
+    }
+    list.push(ThreadUnread {
+        channel: channel.into(),
+        thread_ts: thread_ts.into(),
+        snippet: snippet.into(),
+        count: 1,
+        last_ts: reply_ts.into(),
+    });
+    if list.len() > THREAD_CAP {
+        list.remove(0);
+    }
+}
+
+fn emit_threads(app: &AppHandle, s: &Session) {
+    let list = s.threads.lock().unwrap().clone();
+    let _ = save_json(&s.threads_path, &list);
+    let _ = app.emit("threads-changed", list);
+}
+
+fn clear_thread(app: &AppHandle, s: &Session, channel: &str, thread_ts: &str) {
+    let changed = {
+        let mut list = s.threads.lock().unwrap();
+        let before = list.len();
+        list.retain(|t| !(t.channel == channel && t.thread_ts == thread_ts));
+        list.len() != before
+    };
+    if changed {
+        emit_threads(app, s);
+    }
+}
+
+fn window_focused(app: &AppHandle) -> bool {
+    app.get_webview_window("main").and_then(|w| w.is_focused().ok()).unwrap_or(false)
+}
+
+/// A reply landed in some thread. Decide (off the event path: it may need one API call) whether it
+/// concerns us, then record it as an unread thread and notify.
+fn on_reply(app: AppHandle, s: Arc<Session>, muted: Arc<AtomicBool>, ev: Value) {
+    async_runtime::spawn(async move {
+        let ch = ev["channel"].as_str().unwrap_or("").to_string();
+        let thread_ts = ev["thread_ts"].as_str().unwrap_or("").to_string();
+        let reply_ts = ev["ts"].as_str().unwrap_or("").to_string();
+        let key = format!("{ch}|{thread_ts}");
+        let user = ev["user"].as_str().unwrap_or("");
+
+        if user == s.me {
+            // replying means following, and means we've read it
+            s.following.lock().unwrap().insert(key, true);
+            clear_thread(&app, &s, &ch, &thread_ts);
+            return;
+        }
+        let mode = s.mute.lock().unwrap().get(&ch).cloned();
+        let direct = ev["text"].as_str().is_some_and(|t| t.contains(&format!("<@{}>", s.me)));
+        match mode.as_deref() {
+            Some("muted") => return,
+            Some("mentions") if !direct => return,
+            _ => {}
+        }
+
+        let known = s.following.lock().unwrap().get(&key).copied();
+        let mut parent_text = None;
+        let following = match known {
+            Some(f) => f,
+            None => match s.client.replies(&ch, &thread_ts).await {
+                Ok(msgs) => {
+                    let f = is_following(&msgs, &s.me);
+                    parent_text = msgs.first().map(|m| m.text.clone());
+                    let mut map = s.following.lock().unwrap();
+                    if map.len() > 2000 {
+                        map.clear();
+                    }
+                    map.insert(key, f);
+                    f
+                }
+                Err(_) => false, // don't cache: try again on the next reply
+            },
+        };
+        if !(following || direct) {
+            return;
+        }
+
+        let viewing = window_focused(&app)
+            && s.viewing_thread.lock().unwrap().as_ref() == Some(&(ch.clone(), thread_ts.clone()));
+        if viewing {
+            return;
+        }
+        let snippet = {
+            let users = s.users.lock().unwrap();
+            let text = parent_text
+                .or_else(|| s.cache.lock().unwrap().get(&ch, &thread_ts).ok().flatten().map(|m| m.text))
+                .unwrap_or_default();
+            let t: String = plain(&text, &users).chars().take(80).collect();
+            if t.is_empty() { "Thread".to_string() } else { t }
+        };
+        upsert_thread(&mut s.threads.lock().unwrap(), &ch, &thread_ts, &snippet, &reply_ts);
+        emit_threads(&app, &s);
+        notify(&app, &s, &muted, &ev, true);
+    });
+}
+
+#[tauri::command]
+async fn unread_threads(state: State<'_, AppState>) -> Result<Vec<ThreadUnread>, String> {
+    Ok(session(&state).await?.threads.lock().unwrap().clone())
+}
+
+#[tauri::command]
+async fn mark_thread_read(app: AppHandle, state: State<'_, AppState>, channel: String, thread_ts: String) -> Result<(), String> {
+    let s = session(&state).await?;
+    clear_thread(&app, &s, &channel, &thread_ts);
+    Ok(())
+}
+
+#[tauri::command]
+async fn set_viewing_thread(state: State<'_, AppState>, channel: Option<String>, thread_ts: Option<String>) -> Result<(), String> {
+    *session(&state).await?.viewing_thread.lock().unwrap() = channel.zip(thread_ts);
+    Ok(())
 }
 
 // ---------- events: cache upkeep + desktop notifications ----------
@@ -169,7 +339,7 @@ fn show_notification(app: &AppHandle, title: &str, body: &str, _target: Value) {
     let _ = app.notification().builder().title(title).body(body).show();
 }
 
-fn notify(app: &AppHandle, s: &Session, muted: &AtomicBool, ev: &Value) {
+fn notify(app: &AppHandle, s: &Session, muted: &AtomicBool, ev: &Value, followed: bool) {
     if muted.load(Relaxed) {
         return;
     }
@@ -178,10 +348,12 @@ fn notify(app: &AppHandle, s: &Session, muted: &AtomicBool, ev: &Value) {
         return;
     }
     let ch = ev["channel"].as_str().unwrap_or("");
-    if s.muted_chans.lock().unwrap().contains(ch) {
-        return;
-    }
     let text = ev["text"].as_str().unwrap_or("");
+    match s.mute.lock().unwrap().get(ch).map(String::as_str) {
+        Some("muted") => return,
+        Some("mentions") if !text.contains(&format!("<@{}>", s.me)) => return,
+        _ => {}
+    }
     let (label, dm) = s
         .chans
         .lock()
@@ -191,7 +363,7 @@ fn notify(app: &AppHandle, s: &Session, muted: &AtomicBool, ev: &Value) {
         .unwrap_or_else(|| (String::new(), ch.starts_with('D')));
     let mention = text.contains(&format!("<@{}>", s.me))
         || ["<!channel>", "<!here>", "<!everyone>"].iter().any(|t| text.contains(t));
-    if !(dm || mention) {
+    if !(dm || mention || followed) {
         return;
     }
     let win = app.get_webview_window("main");
@@ -212,7 +384,13 @@ fn notify(app: &AppHandle, s: &Session, muted: &AtomicBool, ev: &Value) {
         }
         (sender, body)
     };
-    let title = if dm { sender } else { format!("{sender} in #{label}") };
+    let title = if dm {
+        sender
+    } else if followed {
+        format!("{sender} replied in a thread in #{label}")
+    } else {
+        format!("{sender} in #{label}")
+    };
     // clicking the toast opens this conversation (and the thread, for replies)
     let thread = ev["thread_ts"].as_str().filter(|t| Some(*t) != ev["ts"].as_str());
     show_notification(app, &title, &body, json!({ "channel": ch, "thread_ts": thread }));
@@ -221,7 +399,7 @@ fn notify(app: &AppHandle, s: &Session, muted: &AtomicBool, ev: &Value) {
     }
 }
 
-fn handle_event(app: &AppHandle, s: &Session, muted: &AtomicBool, ev: &Value) {
+fn handle_event(app: &AppHandle, s: &Arc<Session>, muted: &Arc<AtomicBool>, ev: &Value) {
     let ch = ev["channel"].as_str().unwrap_or("");
     match ev["type"].as_str() {
         Some("message") => match ev["subtype"].as_str() {
@@ -229,7 +407,12 @@ fn handle_event(app: &AppHandle, s: &Session, muted: &AtomicBool, ev: &Value) {
                 if let Ok(m) = serde_json::from_value::<Message>(ev.clone()) {
                     let _ = s.cache.lock().unwrap().put_messages(ch, &[m]);
                 }
-                notify(app, s, muted, ev);
+                let is_reply = ev["thread_ts"].as_str().is_some_and(|t| Some(t) != ev["ts"].as_str());
+                if is_reply {
+                    on_reply(app.clone(), s.clone(), muted.clone(), ev.clone());
+                } else {
+                    notify(app, s, muted, ev, false);
+                }
             }
             Some("message_changed") => {
                 if let Ok(m) = serde_json::from_value::<Message>(ev["message"].clone()) {
@@ -268,7 +451,8 @@ async fn connect(app: AppHandle, state: State<'_, AppState>) -> Result<Value, St
     std::fs::create_dir_all(&dir).map_err(err)?;
     let team = me["team_id"].as_str().unwrap_or("team");
     let cache = Cache::open(dir.join(format!("{team}.db")).to_str().unwrap()).map_err(err)?;
-    let muted_path = dir.join(format!("{team}.muted.json"));
+    let mute_path = dir.join(format!("{team}.muted.json"));
+    let threads_path = dir.join(format!("{team}.threads.json"));
 
     let users: HashMap<String, String> = client
         .users()
@@ -287,8 +471,12 @@ async fn connect(app: AppHandle, state: State<'_, AppState>) -> Result<Value, St
         chans: Mutex::new(HashMap::new()),
         current: Mutex::new(String::new()),
         scanning: AtomicBool::new(false),
-        muted_chans: Mutex::new(load_muted(&muted_path)),
-        muted_path,
+        mute: Mutex::new(load_mutes(&mute_path)),
+        mute_path,
+        threads: Mutex::new(load_json(&threads_path)),
+        threads_path,
+        following: Mutex::new(HashMap::new()),
+        viewing_thread: Mutex::new(None),
     });
     *state.session.lock().await = Some(session.clone());
 
@@ -439,11 +627,11 @@ async fn refresh_unread(app: AppHandle, state: State<'_, AppState>, channels: Op
     if s.scanning.swap(true, Relaxed) {
         return Ok(());
     }
-    let muted = s.muted_chans.lock().unwrap().clone();
+    let muted = s.mute.lock().unwrap().clone();
     let ids: Vec<String> = channels
         .unwrap_or_else(|| s.chans.lock().unwrap().keys().cloned().collect())
         .into_iter()
-        .filter(|id| !muted.contains(id))
+        .filter(|id| !muted.contains_key(id)) // muted and mentions-only channels aren't scanned
         .collect();
     for id in ids.into_iter().take(300) {
         match s.client.is_unread(&id).await {
@@ -606,7 +794,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             has_tokens, save_tokens, sign_out, connect, set_muted, set_current, conversations, history,
-            replies, send, react, muted_channels, set_channel_muted, edit_message, delete_message, mark_read, refresh_unread, set_unread,
+            replies, send, react, mute_modes, set_channel_mute, unread_threads, mark_thread_read, set_viewing_thread, edit_message, delete_message, mark_read, refresh_unread, set_unread,
             user_names, emoji_list, upload, fetch_file, download_file
         ])
         .run(tauri::generate_context!())
@@ -641,15 +829,57 @@ mod tests {
 mod mute_tests {
     use super::*;
 
+    fn tmp(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("brisk-{name}-{}.json", std::process::id()))
+    }
+
     #[test]
-    fn muted_set_roundtrips_and_survives_garbage() {
-        let path = std::env::temp_dir().join(format!("brisk-muted-test-{}.json", std::process::id()));
-        assert!(load_muted(&path).is_empty(), "missing file -> empty");
-        let set: HashSet<String> = ["C2", "C1"].iter().map(|s| s.to_string()).collect();
-        save_muted(&path, &set).unwrap();
-        assert_eq!(load_muted(&path), set);
+    fn mute_modes_roundtrip_and_survive_garbage() {
+        let path = tmp("mutes");
+        assert!(load_mutes(&path).is_empty(), "missing file -> empty");
+        let map = HashMap::from([("C1".to_string(), "muted".to_string()), ("C2".to_string(), "mentions".to_string())]);
+        save_json(&path, &map).unwrap();
+        assert_eq!(load_mutes(&path), map);
         std::fs::write(&path, "not json").unwrap();
-        assert!(load_muted(&path).is_empty(), "corrupt file -> empty, no crash");
+        assert!(load_mutes(&path).is_empty(), "corrupt file -> empty, no crash");
+        std::fs::write(&path, r#"{"C1":"bogus","C2":"mentions"}"#).unwrap();
+        assert_eq!(load_mutes(&path), HashMap::from([("C2".to_string(), "mentions".to_string())]));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn old_list_format_migrates_to_muted() {
+        let path = tmp("mutes-old");
+        std::fs::write(&path, r#"["C1","C2"]"#).unwrap();
+        let m = load_mutes(&path);
+        assert_eq!((m.len(), m["C1"].as_str()), (2, "muted"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    fn msg(user: &str, text: &str) -> Message {
+        Message { ts: "1.0".into(), user: Some(user.into()), text: text.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn following_rules() {
+        assert!(is_following(&[msg("U1", "mine"), msg("U2", "reply")], "U1"), "started it");
+        assert!(is_following(&[msg("U2", "q"), msg("U3", "a"), msg("U1", "me too")], "U1"), "replied");
+        assert!(is_following(&[msg("U2", "hey <@U1> look")], "U1"), "mentioned");
+        assert!(!is_following(&[msg("U2", "a"), msg("U3", "b")], "U1"), "bystander");
+        assert!(!is_following(&[], "U1"));
+    }
+
+    #[test]
+    fn thread_unread_counts_and_caps() {
+        let mut l = vec![];
+        upsert_thread(&mut l, "C1", "1.0", "hello", "2.0");
+        upsert_thread(&mut l, "C1", "1.0", "hello", "3.0");
+        upsert_thread(&mut l, "C2", "1.0", "other", "4.0");
+        assert_eq!((l.len(), l[0].count, l[0].last_ts.as_str()), (2, 2, "3.0"));
+        for i in 0..THREAD_CAP + 5 {
+            upsert_thread(&mut l, "C9", &format!("{i}.0"), "x", "9.0");
+        }
+        assert_eq!(l.len(), THREAD_CAP);
+        assert!(l.iter().all(|t| t.channel == "C9"), "oldest entries are evicted first");
     }
 }

@@ -9,7 +9,7 @@ const S = {
   current: null, oldest: null, loading: false, done: false,
   msgs: new Map(),                 // ts -> message, current channel
   thread: null,                    // { channel, ts, msgs: Map }
-  mutedChans: new Set(), unread: new Set(), marked: {}, lastUnreadCount: -1, lastScan: 0,
+  mute: {}, threads: [], unread: new Set(), marked: {}, lastUnreadCount: -1, lastScan: 0,
   muted: localStorage.getItem("muted") === "1",
 };
 
@@ -79,8 +79,9 @@ function msgEl(m, v) {
   if (m.reactions?.length) d.append(reactionsEl(m, v));
   if (!v.thread && m.reply_count) {
     const a = document.createElement("a");
-    a.className = "replies";
-    a.textContent = `${m.reply_count} ${m.reply_count === 1 ? "reply" : "replies"}`;
+    const fresh = threadUnread(v.channel, m.thread_ts || m.ts);
+    a.className = "replies" + (fresh ? " unread" : "");
+    a.textContent = `${m.reply_count} ${m.reply_count === 1 ? "reply" : "replies"}${fresh ? " · new" : ""}`;
     a.onclick = () => openThread(m);
     d.append(a);
   }
@@ -333,6 +334,8 @@ for (const [id, ctx, ta] of [["messages", mainCtx, mainTa], ["thread-msgs", thre
 async function openThread(m) {
   const ts = m.thread_ts || m.ts;
   S.thread = { channel: S.current, ts, msgs: new Map() };
+  invoke("set_viewing_thread", { channel: S.current, threadTs: ts }).catch(() => {});
+  invoke("mark_thread_read", { channel: S.current, threadTs: ts }).catch(() => {});
   $("main").classList.add("thread-open");
   $("thread").hidden = false;
   $("thread-msgs").textContent = "";
@@ -349,6 +352,7 @@ async function openThread(m) {
 }
 
 function closeThread() {
+  if (S.thread) invoke("set_viewing_thread", { channel: null, threadTs: null }).catch(() => {});
   S.thread = null;
   $("thread").hidden = true;
   $("main").classList.remove("thread-open");
@@ -356,58 +360,83 @@ function closeThread() {
 $("thread-close").onclick = closeThread;
 
 // ---------- sidebar / channels ----------
+const muteMode = (id) => S.mute[id] || "all";   // "all" | "mentions" | "muted"
+const mentionsMe = (text) => !!S.me && (text || "").includes(`<@${S.me.user_id}>`);
+const threadUnread = (ch, ts) => S.threads.some((t) => t.channel === ch && t.thread_ts === ts);
+const totalUnread = () => S.unread.size + S.threads.length;
+
 function drawChannels() {
   const q = $("filter").value.toLowerCase();
   const nav = $("channels"); nav.textContent = "";
   const frag = document.createDocumentFragment();
   let last = null;
+  const unreadThreads = S.threads.filter((t) => !q || t.snippet.toLowerCase().includes(q)).sort((a, b) => (a.last_ts < b.last_ts ? 1 : -1));
+  if (unreadThreads.length) {
+    const h = document.createElement("div"); h.className = "sect"; h.textContent = "Threads"; frag.append(h);
+    for (const t of unreadThreads) {
+      const c = S.chans.find((x) => x.id === t.channel);
+      const el = document.createElement("div");
+      el.className = "ch thread unread";
+      el.textContent = `🧵 ${c ? (c.is_dm ? c.label : "#" + c.label) : ""} · ${t.snippet}${t.count > 1 ? ` (${t.count})` : ""}`;
+      el.title = t.snippet;
+      el.onclick = () => jumpTo(t.channel, t.thread_ts);
+      frag.append(el);
+    }
+  }
   for (const c of S.chans) {
     if (q && !c.label.toLowerCase().includes(q)) continue;
     const sect = c.is_dm ? "Direct messages" : "Channels";
     if (sect !== last) { const s = document.createElement("div"); s.className = "sect"; s.textContent = sect; frag.append(s); last = sect; }
     const el = document.createElement("div");
-    const muted = S.mutedChans.has(c.id);
-    el.className = "ch" + (c.id === S.current ? " sel" : "") + (muted ? " muted" : S.unread.has(c.id) ? " unread" : "");
-    el.textContent = (c.is_dm ? "● " : c.is_private ? "🔒 " : "# ") + c.label + (muted ? " 🔕" : "");
+    const mode = muteMode(c.id);
+    el.className = "ch" + (c.id === S.current ? " sel" : "") + (mode === "muted" ? " muted" : mode === "mentions" ? " mentions" : "") + (mode !== "muted" && S.unread.has(c.id) ? " unread" : "");
+    el.textContent = (c.is_dm ? "● " : c.is_private ? "🔒 " : "# ") + c.label + (mode === "muted" ? " 🔕" : mode === "mentions" ? " @" : "");
     el.onclick = () => open(c);
     el.oncontextmenu = (e) => { e.preventDefault(); showCtx(e.clientX, e.clientY, c); };
     frag.append(el);
   }
   nav.append(frag);
-  document.title = S.unread.size ? `(${S.unread.size}) Brisk` : "Brisk";
-  if (S.unread.size !== S.lastUnreadCount) { S.lastUnreadCount = S.unread.size; invoke("set_unread", { count: S.unread.size }).catch(() => {}); }
+  const n = totalUnread();
+  document.title = n ? `(${n}) Brisk` : "Brisk";
+  if (n !== S.lastUnreadCount) { S.lastUnreadCount = n; invoke("set_unread", { count: n }).catch(() => {}); }
 }
 
 // ---------- per-channel mute (local to Brisk: Slack's API can't see or set mute) ----------
-// Muted = no desktop notifications, no unread badge, skipped by unread scans.
-async function toggleMute(c) {
-  const muted = !S.mutedChans.has(c.id);
-  try { await invoke("set_channel_muted", { channel: c.id, muted }); }
+// all      = default: notify and badge for everything
+// mentions = only messages that @mention you notify or badge (channels only)
+// muted    = no notifications, no badge; skipped by unread scans
+const MODE_LABEL = { all: "🔔 Notify for everything", mentions: "@ Mentions only", muted: "🔕 Mute" };
+
+async function setMute(c, mode) {
+  if (muteMode(c.id) === mode) return;
+  try { await invoke("set_channel_mute", { channel: c.id, mode }); }
   catch (e) { return toast("Couldn't save mute setting: " + e); }
-  muted ? S.mutedChans.add(c.id) : S.mutedChans.delete(c.id);
-  if (muted) S.unread.delete(c.id);
+  mode === "all" ? delete S.mute[c.id] : (S.mute[c.id] = mode);
+  if (mode !== "all") S.unread.delete(c.id);   // anything shown before may not have been a mention
   drawChannels(); drawChanMute();
-  toast(`${muted ? "Muted" : "Unmuted"} ${c.is_dm ? "" : "#"}${c.label}`);
-  if (!muted) syncUnread(true);   // it may have unread messages we ignored while muted
+  toast(`${c.is_dm ? "" : "#"}${c.label}: ${MODE_LABEL[mode].replace(/^\S+ /, "").toLowerCase()}`);
+  if (mode === "all") syncUnread(true);        // it may have unread messages we ignored
 }
 
 function drawChanMute() {
   const c = S.chans.find((x) => x.id === S.current), b = $("chan-mute");
   b.hidden = !c;
   if (!c) return;
-  const muted = S.mutedChans.has(c.id);
-  b.textContent = muted ? "🔕" : "🔔";
-  b.title = muted ? "Muted — click to unmute" : "Mute this conversation";
-  b.onclick = () => toggleMute(c);
+  const mode = muteMode(c.id);
+  b.textContent = { all: "🔔", mentions: "@", muted: "🔕" }[mode];
+  b.title = "Notifications: " + MODE_LABEL[mode].replace(/^\S+ /, "") + " (click to change)";
+  b.onclick = () => { const r = b.getBoundingClientRect(); showCtx(r.right - 190, r.bottom + 4, c); };
 }
 
 function showCtx(x, y, c) {
-  const m = $("ctx"), muted = S.mutedChans.has(c.id);
+  const m = $("ctx"), cur = muteMode(c.id);
   m.textContent = "";
-  m.append(btn(muted ? "🔔 Unmute" : "🔕 Mute", "", () => { hideCtx(); toggleMute(c); }));
+  for (const mode of c.is_dm ? ["all", "muted"] : ["all", "mentions", "muted"]) {   // DMs have no @mentions
+    m.append(btn((mode === cur ? "✓ " : "\u2003") + MODE_LABEL[mode], "", () => { hideCtx(); setMute(c, mode); }));
+  }
   m.hidden = false;
-  m.style.left = Math.min(x, innerWidth - 190) + "px";
-  m.style.top = Math.min(y, innerHeight - 50) + "px";
+  m.style.left = Math.max(8, Math.min(x, innerWidth - 210)) + "px";
+  m.style.top = Math.min(y, innerHeight - 120) + "px";
 }
 const hideCtx = () => { $("ctx").hidden = true; };
 document.addEventListener("mousedown", (e) => { if (!e.target.closest("#ctx")) hideCtx(); });
@@ -440,9 +469,13 @@ function syncUnread(all) {
   S.lastScan = Date.now();
   invoke("refresh_unread", { channels: all ? null : [...S.unread] }).catch(() => {});
 }
-window.addEventListener("focus", () => { markRead(); syncUnread(false); });
+window.addEventListener("focus", () => {
+  markRead(); syncUnread(false);
+  if (S.thread) invoke("mark_thread_read", { channel: S.thread.channel, threadTs: S.thread.ts }).catch(() => {});
+});
 listen("unread-state", ({ payload: { channel, unread } }) => {
-  if (unread && channel !== S.current && !S.mutedChans.has(channel)) S.unread.add(channel); else S.unread.delete(channel);
+  if (muteMode(channel) !== "all") return;   // mentions-only/muted channels are only badged by live @mentions
+  if (unread && channel !== S.current) S.unread.add(channel); else S.unread.delete(channel);
   drawChannels();
 });
 
@@ -522,18 +555,31 @@ function onEvent(ev) {
     if (ev.subtype !== "thread_broadcast") return;
   }
   if (ev.channel === S.current) { appendMsg(mainView(), ev); markRead(); }
-  else if (ev.user !== S.me?.user_id && !isReply && !S.mutedChans.has(ev.channel)) { S.unread.add(ev.channel); drawChannels(); }
+  else if (ev.user !== S.me?.user_id && !isReply) {
+    const mode = muteMode(ev.channel);
+    if (mode === "all" || (mode === "mentions" && mentionsMe(ev.text))) { S.unread.add(ev.channel); drawChannels(); }
+  }
 }
 listen("slack-event", ({ payload }) => { try { onEvent(payload); } catch (e) { console.error(e); } });
 
 // ---------- notification click-through ----------
 // Rust emits this when a desktop notification is clicked: jump to the conversation (and thread).
-listen("open-conversation", async ({ payload }) => {
-  const c = S.chans.find((x) => x.id === payload?.channel);
+async function jumpTo(channel, threadTs) {
+  const c = S.chans.find((x) => x.id === channel);
   if (!c) return;
   $("filter").value = "";
   if (S.current !== c.id) await open(c); else drawChannels();
-  if (payload.thread_ts) openThread({ ts: payload.thread_ts, thread_ts: payload.thread_ts });
+  if (threadTs) openThread({ ts: threadTs, thread_ts: threadTs });
+}
+listen("open-conversation", ({ payload }) => jumpTo(payload?.channel, payload?.thread_ts));
+
+// ---------- thread read state (local to Brisk: Slack has no public API for it) ----------
+// Rust tracks replies in threads you started, replied in, or were @mentioned in, and pushes the list.
+listen("threads-changed", ({ payload }) => {
+  S.threads = payload || [];
+  drawChannels();
+  const v = mainView();
+  if (v) for (const m of v.map.values()) if (m.reply_count) paint(v, m.ts);   // refresh "new" markers
 });
 
 // ---------- toast ----------
@@ -556,7 +602,8 @@ async function start() {
   invoke("set_muted", { muted: S.muted });
   invoke("emoji_list").then((m) => { S.custom = m || {}; }).catch(() => {});   // custom emoji load in the background
   S.names = await invoke("user_names");
-  S.mutedChans = new Set(await invoke("muted_channels"));
+  S.mute = (await invoke("mute_modes")) || {};
+  S.threads = (await invoke("unread_threads")) || [];
   S.chans = await invoke("conversations");
   drawChannels();
   syncUnread(true);
