@@ -11,13 +11,18 @@ use std::{
 };
 use tauri::{
     async_runtime,
+    image::Image,
     ipc::{InvokeBody, Request, Response},
-    AppHandle, Emitter, Manager, State, UserAttentionType,
+    menu::{Menu, MenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    AppHandle, Emitter, Manager, State, UserAttentionType, WindowEvent,
 };
 use tauri_plugin_notification::NotificationExt;
 
 const SERVICE: &str = "brisk";
 const MAX_UPLOAD: usize = 100 * 1024 * 1024;
+const TRAY_ICON: &[u8] = include_bytes!("../icons/tray.png");
+const TRAY_ICON_UNREAD: &[u8] = include_bytes!("../icons/tray-unread.png");
 
 struct Session {
     client: Client,
@@ -28,6 +33,8 @@ struct Session {
     chans: Mutex<HashMap<String, (String, bool)>>,
     /// channel the user is looking at (for notification suppression)
     current: Mutex<String>,
+    /// guards the background unread scan so only one runs at a time
+    scanning: AtomicBool,
 }
 
 #[derive(Default)]
@@ -213,6 +220,7 @@ async fn connect(app: AppHandle, state: State<'_, AppState>) -> Result<Value, St
         users: Mutex::new(users),
         chans: Mutex::new(HashMap::new()),
         current: Mutex::new(String::new()),
+        scanning: AtomicBool::new(false),
     });
     *state.session.lock().await = Some(session.clone());
 
@@ -327,6 +335,79 @@ async fn react(state: State<'_, AppState>, channel: String, ts: String, name: St
 }
 
 #[tauri::command]
+async fn edit_message(state: State<'_, AppState>, channel: String, ts: String, text: String) -> Result<(), String> {
+    let s = session(&state).await?;
+    s.client.update(&channel, &ts, &text).await.map_err(err)?;
+    let mut cache = s.cache.lock().unwrap();
+    if let Ok(Some(mut m)) = cache.get(&channel, &ts) {
+        m.text = text;
+        m.edited = Some(json!({ "user": s.me }));
+        let _ = cache.put_messages(&channel, &[m]);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn delete_message(state: State<'_, AppState>, channel: String, ts: String) -> Result<(), String> {
+    let s = session(&state).await?;
+    s.client.delete(&channel, &ts).await.map_err(err)?;
+    let _ = s.cache.lock().unwrap().delete(&channel, &ts);
+    Ok(())
+}
+
+// ---------- read state ----------
+
+#[tauri::command]
+async fn mark_read(state: State<'_, AppState>, channel: String, ts: String) -> Result<(), String> {
+    session(&state).await?.client.mark(&channel, &ts).await.map_err(err)
+}
+
+/// Asks Slack which conversations are unread (all of them, or just `channels`) and emits an
+/// `unread-state` event per answer, so the sidebar fills in progressively. Paced to respect
+/// Slack's rate limits; gives up quietly if rate limited.
+#[tauri::command]
+async fn refresh_unread(app: AppHandle, state: State<'_, AppState>, channels: Option<Vec<String>>) -> Result<(), String> {
+    let s = session(&state).await?;
+    if s.scanning.swap(true, Relaxed) {
+        return Ok(());
+    }
+    let ids: Vec<String> = channels.unwrap_or_else(|| s.chans.lock().unwrap().keys().cloned().collect());
+    for id in ids.into_iter().take(300) {
+        match s.client.is_unread(&id).await {
+            Ok(unread) => {
+                let _ = app.emit("unread-state", json!({ "channel": id, "unread": unread }));
+            }
+            Err(brisk_core::error::Error::RateLimited(_)) => break,
+            Err(_) => {}
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    }
+    s.scanning.store(false, Relaxed);
+    Ok(())
+}
+
+// ---------- tray ----------
+
+fn show_main(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
+}
+
+#[tauri::command]
+fn set_unread(app: AppHandle, count: u32) {
+    if let Some(tray) = app.tray_by_id("tray") {
+        let tip = if count > 0 { format!("Brisk — {count} unread") } else { "Brisk".to_string() };
+        let _ = tray.set_tooltip(Some(tip));
+        if let Ok(img) = Image::from_bytes(if count > 0 { TRAY_ICON_UNREAD } else { TRAY_ICON }) {
+            let _ = tray.set_icon(Some(img));
+        }
+    }
+}
+
+#[tauri::command]
 async fn user_names(state: State<'_, AppState>) -> Result<HashMap<String, String>, String> {
     Ok(session(&state).await?.users.lock().unwrap().clone())
 }
@@ -421,9 +502,39 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
         .manage(AppState::default())
+        .setup(|app| {
+            let show = MenuItem::with_id(app, "show", "Show Brisk", true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", "Quit Brisk", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show, &quit])?;
+            TrayIconBuilder::with_id("tray")
+                .icon(Image::from_bytes(TRAY_ICON)?)
+                .tooltip("Brisk")
+                .menu(&menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, ev| match ev.id.as_ref() {
+                    "show" => show_main(app),
+                    "quit" => app.exit(0),
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, ev| {
+                    if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = ev {
+                        show_main(tray.app_handle());
+                    }
+                })
+                .build(app)?;
+            Ok(())
+        })
+        // Closing the window keeps Brisk running in the tray so notifications keep working.
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             has_tokens, save_tokens, sign_out, connect, set_muted, set_current, conversations, history,
-            replies, send, react, user_names, emoji_list, upload, fetch_file, download_file
+            replies, send, react, edit_message, delete_message, mark_read, refresh_unread, set_unread,
+            user_names, emoji_list, upload, fetch_file, download_file
         ])
         .run(tauri::generate_context!())
         .expect("error while running Brisk");

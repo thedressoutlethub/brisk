@@ -61,6 +61,9 @@ pub struct Message {
     pub reactions: Vec<Reaction>,
     #[serde(default)]
     pub files: Vec<FileInfo>,
+    /// Present once a message has been edited: {user, ts}.
+    #[serde(default)]
+    pub edited: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

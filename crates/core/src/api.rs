@@ -151,6 +151,26 @@ impl Client {
         self.call("reactions.remove", json!({"channel":channel,"timestamp":ts,"name":name})).await.map(|_| ())
     }
 
+    /// Edits one of our own messages (Slack rejects others' unless admin).
+    pub async fn update(&self, channel: &str, ts: &str, text: &str) -> Result<()> {
+        self.call("chat.update", json!({"channel":channel,"ts":ts,"text":text})).await.map(|_| ())
+    }
+
+    pub async fn delete(&self, channel: &str, ts: &str) -> Result<()> {
+        self.call("chat.delete", json!({"channel":channel,"ts":ts})).await.map(|_| ())
+    }
+
+    /// Moves the read cursor, which syncs unread state to Slack's other clients.
+    pub async fn mark(&self, channel: &str, ts: &str) -> Result<()> {
+        self.call("conversations.mark", json!({"channel":channel,"ts":ts})).await.map(|_| ())
+    }
+
+    /// Whether the conversation has unread messages for this user.
+    pub async fn is_unread(&self, channel: &str) -> Result<bool> {
+        let v = self.call("conversations.info", json!({"channel":channel})).await?;
+        Ok(parse_unread(&v["channel"]))
+    }
+
     /// Custom emoji: name -> image URL, or `alias:other_name`.
     pub async fn emoji_list(&self) -> Result<HashMap<String, String>> {
         let v = self.call("emoji.list", json!({})).await?;
@@ -203,5 +223,38 @@ impl Client {
     pub async fn socket_url(&self) -> Result<String> {
         let v = self.call("apps.connections.open", json!({})).await?;
         Ok(v["url"].as_str().unwrap_or_default().to_string())
+    }
+}
+
+/// Reads unread state from a `conversations.info` channel object. Prefers Slack's own
+/// counters, falling back to comparing the newest message against the read cursor.
+pub fn parse_unread(c: &Value) -> bool {
+    if let Some(n) = c["unread_count_display"].as_u64().or_else(|| c["unread_count"].as_u64()) {
+        return n > 0;
+    }
+    let latest = c["latest"]["ts"].as_str().or_else(|| c["latest"].as_str());
+    match (latest, c["last_read"].as_str()) {
+        (Some(l), Some(r)) => l > r,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unread_from_counters() {
+        assert!(parse_unread(&json!({"unread_count_display": 3, "last_read": "5.0"})));
+        assert!(!parse_unread(&json!({"unread_count_display": 0, "unread_count": 4})));
+        assert!(parse_unread(&json!({"unread_count": 1})));
+    }
+
+    #[test]
+    fn unread_from_read_cursor() {
+        assert!(parse_unread(&json!({"last_read": "1700000001.000100", "latest": {"ts": "1700000002.000100"}})));
+        assert!(!parse_unread(&json!({"last_read": "1700000002.000100", "latest": {"ts": "1700000002.000100"}})));
+        assert!(parse_unread(&json!({"last_read": "1.0", "latest": "2.0"})));
+        assert!(!parse_unread(&json!({})), "unknown state must not show as unread");
     }
 }

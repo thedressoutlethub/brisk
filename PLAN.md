@@ -30,7 +30,8 @@ Tokens go in Windows Credential Manager (not plain files).
 2. [ ] Slack app manifest + OAuth/token setup flow, credential storage
 3. [x] Tauri shell + sidebar/channel list/message view (paged, lazy-rendered; true virtualization still to do)
 4. [x] Composer, threads, reactions, uploads, desktop notifications (DMs + @mentions)
-   [ ] Tray icon, mark-as-read sync with Slack, edit/delete, per-channel mute
+   [x] Tray icon (hide-to-tray, unread badge), read-state sync, edit/delete
+   [ ] Per-channel mute, notification click-through, thread read state
 5. [ ] Search, quick switcher, multi-workspace
 6. [ ] Windows installer (MSI via GitHub Actions), auto-update, memory/startup benchmarks vs Slack
 

@@ -9,7 +9,7 @@ const S = {
   current: null, oldest: null, loading: false, done: false,
   msgs: new Map(),                 // ts -> message, current channel
   thread: null,                    // { channel, ts, msgs: Map }
-  unread: new Set(),
+  unread: new Set(), marked: {}, lastUnreadCount: -1, lastScan: 0,
   muted: localStorage.getItem("muted") === "1",
 };
 
@@ -74,7 +74,7 @@ function msgEl(m, v) {
   d.dataset.ts = m.ts;
   const t = new Date(parseFloat(m.ts) * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
   const who = esc(S.names[m.user] || m.username || m.user || "app");
-  d.innerHTML = `<span class="who">${who}</span><span class="ts">${t}</span><div class="body">${render(m.text || "")}</div>`;
+  d.innerHTML = `<span class="who">${who}</span><span class="ts">${t}</span><div class="body">${render(m.text || "")}${m.edited ? ' <span class="edited">(edited)</span>' : ""}</div>`;
   for (const f of m.files || []) d.append(fileEl(f));
   if (m.reactions?.length) d.append(reactionsEl(m, v));
   if (!v.thread && m.reply_count) {
@@ -88,8 +88,62 @@ function msgEl(m, v) {
   bar.className = "actions";
   bar.append(btn("😀", "Add reaction", (e) => pickEmoji(e.currentTarget, (n) => toggle(v.channel, m.ts, n))));
   if (!v.thread) bar.append(btn("💬", "Reply in thread", () => openThread(m)));
+  if (m.user === S.me.user_id) {
+    if (!m.subtype) bar.append(btn("✏️", "Edit", () => startEdit(v, m)));
+    bar.append(btn("🗑", "Delete", () => askDelete(v, m)));
+  }
   d.append(bar);
   return d;
+}
+
+// ---------- edit / delete ----------
+function startEdit(v, m) {
+  const el = v.box.querySelector(`[data-ts="${m.ts}"]`);
+  const body = el?.querySelector(".body");
+  if (!body) return;
+  const ta = document.createElement("textarea");
+  ta.className = "edit"; ta.value = m.text || ""; ta.rows = Math.min(8, ta.value.split("\n").length + 1);
+  const hint = document.createElement("div");
+  hint.className = "ts"; hint.textContent = "Enter to save · Shift+Enter for a new line · Esc to cancel";
+  body.replaceWith(ta); ta.after(hint);
+  ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length);
+  ta.addEventListener("keydown", async (e) => {
+    if (e.key === "Escape") return paint(v, m.ts);
+    if (e.key !== "Enter" || e.shiftKey || e.isComposing) return;
+    e.preventDefault();
+    const text = ta.value.trim();
+    if (text === (m.text || "")) return paint(v, m.ts);
+    if (!text) { toast("A message can't be empty — delete it instead"); return; }
+    ta.disabled = true;
+    try {
+      await invoke("edit_message", { channel: v.channel, ts: m.ts, text });
+      const cur = findMsg(v.channel, m.ts) || m;
+      upsert(v.channel, { ...cur, text, edited: { user: S.me.user_id } });   // the echo event will confirm
+    } catch (err) { ta.disabled = false; toast("Edit failed: " + err, 6000); }
+  });
+}
+
+function askDelete(v, m) {
+  const el = v.box.querySelector(`[data-ts="${m.ts}"]`);
+  if (!el || el.querySelector(".confirm")) return;
+  const c = document.createElement("div");
+  c.className = "confirm";
+  const del = btn("Delete", "", async () => {
+    del.disabled = true;
+    try { await invoke("delete_message", { channel: v.channel, ts: m.ts }); remove(v.channel, m.ts); }
+    catch (err) { del.disabled = false; toast("Delete failed: " + err, 6000); }
+  });
+  del.classList.add("danger");
+  c.append("Delete this message? ", del, btn("Cancel", "", () => c.remove()));
+  el.append(c);
+}
+
+// Up-arrow in an empty composer edits your most recent message there (like Slack).
+function editLast(c) {
+  const v = views().find((x) => x.channel === c.channel && x.thread === !!c.threadTs);
+  if (!v) return;
+  const mine = [...v.map.values()].filter((m) => m.user === S.me.user_id && !m.subtype).sort((a, b) => (a.ts < b.ts ? 1 : -1))[0];
+  if (mine) startEdit(v, mine);
 }
 
 // ---------- reactions ----------
@@ -245,6 +299,7 @@ function buildComposer(form, ctx) {
   fi.onchange = async () => { const fs = [...fi.files]; fi.value = ""; await uploadAll(fs, ctx, ta); };
   emo.onclick = () => pickEmoji(emo, (n) => { ta.value += `:${n}:`; ta.focus(); });
   ta.addEventListener("keydown", async (e) => {
+    if (e.key === "ArrowUp" && !ta.value) { const c = ctx(); if (c) { e.preventDefault(); editLast(c); } return; }
     if (e.key !== "Enter" || e.shiftKey || e.isComposing) return;
     e.preventDefault();
     const text = ta.value.trim(), c = ctx();
@@ -318,7 +373,40 @@ function drawChannels() {
   }
   nav.append(frag);
   document.title = S.unread.size ? `(${S.unread.size}) Brisk` : "Brisk";
+  if (S.unread.size !== S.lastUnreadCount) { S.lastUnreadCount = S.unread.size; invoke("set_unread", { count: S.unread.size }).catch(() => {}); }
 }
+
+// ---------- read state sync ----------
+// Moves Slack's read cursor to the newest message once you're looking at the bottom of the
+// focused channel, so other devices clear their unread badges too.
+let markTimer;
+function markRead() {
+  clearTimeout(markTimer);
+  markTimer = setTimeout(() => {
+    const ch = S.current;
+    if (!ch || !document.hasFocus() || !S.msgs.size) return;
+    const box = $("messages");
+    if (box.scrollHeight - box.scrollTop - box.clientHeight > 120) return;
+    let ts = "";
+    for (const k of S.msgs.keys()) if (k > ts) ts = k;
+    if (S.marked[ch] === ts) return;
+    S.marked[ch] = ts;
+    invoke("mark_read", { channel: ch, ts }).catch(() => { delete S.marked[ch]; });
+  }, 400);
+}
+
+// Re-check unread state with Slack: everything at startup, then just the unread ones on focus
+// (clears badges you already read on your phone/other device).
+function syncUnread(all) {
+  if (!all && (!S.unread.size || Date.now() - S.lastScan < 30000)) return;
+  S.lastScan = Date.now();
+  invoke("refresh_unread", { channels: all ? null : [...S.unread] }).catch(() => {});
+}
+window.addEventListener("focus", () => { markRead(); syncUnread(false); });
+listen("unread-state", ({ payload: { channel, unread } }) => {
+  if (unread && channel !== S.current) S.unread.add(channel); else S.unread.delete(channel);
+  drawChannels();
+});
 
 async function open(c) {
   closeThread();
@@ -329,6 +417,7 @@ async function open(c) {
   drawChannels();
   await loadMore(true);
   mainTa.focus();
+  markRead();
 }
 
 // Pages backwards; keeps scroll position stable when prepending.
@@ -348,7 +437,7 @@ async function loadMore(first) {
   } catch (e) { toast("Couldn't load messages: " + e); }
   finally { S.loading = false; }
 }
-$("messages").addEventListener("scroll", (e) => { if (e.target.scrollTop < 200) loadMore(false); });
+$("messages").addEventListener("scroll", (e) => { if (e.target.scrollTop < 200) loadMore(false); markRead(); });
 
 $("filter").addEventListener("input", drawChannels);
 $("filter").addEventListener("keydown", (e) => {
@@ -366,7 +455,7 @@ $("signout").onclick = async () => { await invoke("sign_out"); location.reload()
 
 // ---------- live events ----------
 function upsert(channel, msg) {
-  for (const v of views()) if (v.channel === channel && v.map.has(msg.ts)) { v.map.set(msg.ts, msg); paint(v, msg.ts); }
+  for (const v of views()) if (v.channel === channel && v.map.has(msg.ts)) { v.map.set(msg.ts, structuredClone(msg)); paint(v, msg.ts); }
 }
 function remove(channel, ts) {
   for (const v of views()) if (v.channel === channel && v.map.delete(ts)) paint(v, ts);
@@ -393,7 +482,7 @@ function onEvent(ev) {
     }
     if (ev.subtype !== "thread_broadcast") return;
   }
-  if (ev.channel === S.current) appendMsg(mainView(), ev);
+  if (ev.channel === S.current) { appendMsg(mainView(), ev); markRead(); }
   else if (ev.user !== S.me?.user_id && !isReply) { S.unread.add(ev.channel); drawChannels(); }
 }
 listen("slack-event", ({ payload }) => { try { onEvent(payload); } catch (e) { console.error(e); } });
@@ -416,10 +505,11 @@ async function start() {
   $("team").textContent = S.me.team;
   drawMute();
   invoke("set_muted", { muted: S.muted });
-  invoke("emoji_list").then((m) => { S.custom = m; }).catch(() => {});   // custom emoji load in the background
+  invoke("emoji_list").then((m) => { S.custom = m || {}; }).catch(() => {});   // custom emoji load in the background
   S.names = await invoke("user_names");
   S.chans = await invoke("conversations");
   drawChannels();
+  syncUnread(true);
 }
 
 $("setup-form").addEventListener("submit", async (e) => {
