@@ -31,7 +31,8 @@ Tokens go in Windows Credential Manager (not plain files).
 3. [x] Tauri shell + sidebar/channel list/message view (paged, lazy-rendered; true virtualization still to do)
 4. [x] Composer, threads, reactions, uploads, desktop notifications (DMs + @mentions)
    [x] Tray icon (hide-to-tray, unread badge), read-state sync, edit/delete
-   [ ] Per-channel mute, notification click-through, thread read state
+   [x] Per-channel mute (local to Brisk), notification click-through (Windows toasts)
+   [ ] Thread read state, mute sync with Slack (no API), mentions-only mute mode
 5. [ ] Search, quick switcher, multi-workspace
 6. [ ] Windows installer (MSI via GitHub Actions), auto-update, memory/startup benchmarks vs Slack
 

@@ -9,7 +9,7 @@ const S = {
   current: null, oldest: null, loading: false, done: false,
   msgs: new Map(),                 // ts -> message, current channel
   thread: null,                    // { channel, ts, msgs: Map }
-  unread: new Set(), marked: {}, lastUnreadCount: -1, lastScan: 0,
+  mutedChans: new Set(), unread: new Set(), marked: {}, lastUnreadCount: -1, lastScan: 0,
   muted: localStorage.getItem("muted") === "1",
 };
 
@@ -366,15 +366,53 @@ function drawChannels() {
     const sect = c.is_dm ? "Direct messages" : "Channels";
     if (sect !== last) { const s = document.createElement("div"); s.className = "sect"; s.textContent = sect; frag.append(s); last = sect; }
     const el = document.createElement("div");
-    el.className = "ch" + (c.id === S.current ? " sel" : "") + (S.unread.has(c.id) ? " unread" : "");
-    el.textContent = (c.is_dm ? "● " : c.is_private ? "🔒 " : "# ") + c.label;
+    const muted = S.mutedChans.has(c.id);
+    el.className = "ch" + (c.id === S.current ? " sel" : "") + (muted ? " muted" : S.unread.has(c.id) ? " unread" : "");
+    el.textContent = (c.is_dm ? "● " : c.is_private ? "🔒 " : "# ") + c.label + (muted ? " 🔕" : "");
     el.onclick = () => open(c);
+    el.oncontextmenu = (e) => { e.preventDefault(); showCtx(e.clientX, e.clientY, c); };
     frag.append(el);
   }
   nav.append(frag);
   document.title = S.unread.size ? `(${S.unread.size}) Brisk` : "Brisk";
   if (S.unread.size !== S.lastUnreadCount) { S.lastUnreadCount = S.unread.size; invoke("set_unread", { count: S.unread.size }).catch(() => {}); }
 }
+
+// ---------- per-channel mute (local to Brisk: Slack's API can't see or set mute) ----------
+// Muted = no desktop notifications, no unread badge, skipped by unread scans.
+async function toggleMute(c) {
+  const muted = !S.mutedChans.has(c.id);
+  try { await invoke("set_channel_muted", { channel: c.id, muted }); }
+  catch (e) { return toast("Couldn't save mute setting: " + e); }
+  muted ? S.mutedChans.add(c.id) : S.mutedChans.delete(c.id);
+  if (muted) S.unread.delete(c.id);
+  drawChannels(); drawChanMute();
+  toast(`${muted ? "Muted" : "Unmuted"} ${c.is_dm ? "" : "#"}${c.label}`);
+  if (!muted) syncUnread(true);   // it may have unread messages we ignored while muted
+}
+
+function drawChanMute() {
+  const c = S.chans.find((x) => x.id === S.current), b = $("chan-mute");
+  b.hidden = !c;
+  if (!c) return;
+  const muted = S.mutedChans.has(c.id);
+  b.textContent = muted ? "🔕" : "🔔";
+  b.title = muted ? "Muted — click to unmute" : "Mute this conversation";
+  b.onclick = () => toggleMute(c);
+}
+
+function showCtx(x, y, c) {
+  const m = $("ctx"), muted = S.mutedChans.has(c.id);
+  m.textContent = "";
+  m.append(btn(muted ? "🔔 Unmute" : "🔕 Mute", "", () => { hideCtx(); toggleMute(c); }));
+  m.hidden = false;
+  m.style.left = Math.min(x, innerWidth - 190) + "px";
+  m.style.top = Math.min(y, innerHeight - 50) + "px";
+}
+const hideCtx = () => { $("ctx").hidden = true; };
+document.addEventListener("mousedown", (e) => { if (!e.target.closest("#ctx")) hideCtx(); });
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") hideCtx(); });
+window.addEventListener("blur", hideCtx);
 
 // ---------- read state sync ----------
 // Moves Slack's read cursor to the newest message once you're looking at the bottom of the
@@ -404,7 +442,7 @@ function syncUnread(all) {
 }
 window.addEventListener("focus", () => { markRead(); syncUnread(false); });
 listen("unread-state", ({ payload: { channel, unread } }) => {
-  if (unread && channel !== S.current) S.unread.add(channel); else S.unread.delete(channel);
+  if (unread && channel !== S.current && !S.mutedChans.has(channel)) S.unread.add(channel); else S.unread.delete(channel);
   drawChannels();
 });
 
@@ -412,7 +450,8 @@ async function open(c) {
   closeThread();
   S.current = c.id; S.oldest = null; S.done = false; S.msgs = new Map(); S.unread.delete(c.id);
   invoke("set_current", { channel: c.id }).catch(() => {});
-  $("chan-title").textContent = (c.is_dm ? "" : "# ") + c.label;
+  $("chan-name").textContent = (c.is_dm ? "" : "# ") + c.label;
+  drawChanMute();
   $("composer").hidden = false; $("messages").textContent = "";
   drawChannels();
   await loadMore(true);
@@ -483,9 +522,19 @@ function onEvent(ev) {
     if (ev.subtype !== "thread_broadcast") return;
   }
   if (ev.channel === S.current) { appendMsg(mainView(), ev); markRead(); }
-  else if (ev.user !== S.me?.user_id && !isReply) { S.unread.add(ev.channel); drawChannels(); }
+  else if (ev.user !== S.me?.user_id && !isReply && !S.mutedChans.has(ev.channel)) { S.unread.add(ev.channel); drawChannels(); }
 }
 listen("slack-event", ({ payload }) => { try { onEvent(payload); } catch (e) { console.error(e); } });
+
+// ---------- notification click-through ----------
+// Rust emits this when a desktop notification is clicked: jump to the conversation (and thread).
+listen("open-conversation", async ({ payload }) => {
+  const c = S.chans.find((x) => x.id === payload?.channel);
+  if (!c) return;
+  $("filter").value = "";
+  if (S.current !== c.id) await open(c); else drawChannels();
+  if (payload.thread_ts) openThread({ ts: payload.thread_ts, thread_ts: payload.thread_ts });
+});
 
 // ---------- toast ----------
 let toastTimer;
@@ -507,6 +556,7 @@ async function start() {
   invoke("set_muted", { muted: S.muted });
   invoke("emoji_list").then((m) => { S.custom = m || {}; }).catch(() => {});   // custom emoji load in the background
   S.names = await invoke("user_names");
+  S.mutedChans = new Set(await invoke("muted_channels"));
   S.chans = await invoke("conversations");
   drawChannels();
   syncUnread(true);

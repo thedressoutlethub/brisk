@@ -28,7 +28,7 @@
     <nav id="channels"></nav>
   </aside>
   <main>
-    <header id="chan-title">Select a conversation</header>
+    <header id="chan-title"><span id="chan-name">Select a conversation</span><button id="chan-mute" class="ico" hidden></button></header>
     <div id="messages"></div>
     <form id="composer" class="composer" hidden></form>
   </main>
@@ -40,6 +40,7 @@
 </section>
 
 <div id="picker" hidden><input id="picker-q" placeholder="Search emoji" autocomplete="off"><div id="picker-grid"></div></div>
+<div id="ctx" hidden></div>
 <div id="toast" hidden></div>
 <script src="app.js"></script>
 </body>

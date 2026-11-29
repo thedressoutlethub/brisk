@@ -3,7 +3,8 @@
 use brisk_core::{api::Client, cache::Cache, socket, types::*};
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering::Relaxed},
         Arc, Mutex,
@@ -33,6 +34,9 @@ struct Session {
     chans: Mutex<HashMap<String, (String, bool)>>,
     /// channel the user is looking at (for notification suppression)
     current: Mutex<String>,
+    /// channels muted in Brisk (Slack's API can't see or set mute), persisted per workspace
+    muted_chans: Mutex<HashSet<String>>,
+    muted_path: PathBuf,
     /// guards the background unread scan so only one runs at a time
     scanning: AtomicBool,
 }
@@ -77,6 +81,31 @@ fn sign_out() -> Result<(), String> {
     Ok(())
 }
 
+// ---------- per-channel mute ----------
+
+fn load_muted(path: &Path) -> HashSet<String> {
+    std::fs::read_to_string(path).ok().and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default()
+}
+
+fn save_muted(path: &Path, set: &HashSet<String>) -> std::io::Result<()> {
+    let mut v: Vec<_> = set.iter().collect();
+    v.sort();
+    std::fs::write(path, serde_json::to_string(&v).unwrap_or_else(|_| "[]".into()))
+}
+
+#[tauri::command]
+async fn muted_channels(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    Ok(session(&state).await?.muted_chans.lock().unwrap().iter().cloned().collect())
+}
+
+#[tauri::command]
+async fn set_channel_muted(state: State<'_, AppState>, channel: String, muted: bool) -> Result<(), String> {
+    let s = session(&state).await?;
+    let mut set = s.muted_chans.lock().unwrap();
+    if muted { set.insert(channel); } else { set.remove(&channel); }
+    save_muted(&s.muted_path, &set).map_err(err)
+}
+
 // ---------- events: cache upkeep + desktop notifications ----------
 
 /// Slack mrkdwn -> plain text for a notification body.
@@ -109,6 +138,37 @@ fn plain(text: &str, users: &HashMap<String, String>) -> String {
     out.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&").chars().take(200).collect()
 }
 
+/// Windows: a native toast whose click brings Brisk forward and tells the UI where to go.
+/// (tauri-plugin-notification has no click callback on desktop.) Other platforms use the plugin.
+#[cfg(windows)]
+fn show_notification(app: &AppHandle, title: &str, body: &str, target: Value) {
+    use tauri_winrt_notification::Toast;
+    // Same rule as the plugin: our own AUMID only when installed; dev/target builds borrow PowerShell's.
+    let installed = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(|d| d.display().to_string()))
+        .is_some_and(|d| !(d.ends_with("\\target\\debug") || d.ends_with("\\target\\release")));
+    let aumid = if installed { app.config().identifier.clone() } else { Toast::POWERSHELL_APP_ID.to_string() };
+    let handle = app.clone();
+    let shown = Toast::new(&aumid)
+        .title(title)
+        .text1(body)
+        .on_activated(move |_| {
+            show_main(&handle);
+            let _ = handle.emit("open-conversation", target.clone());
+            Ok(())
+        })
+        .show();
+    if shown.is_err() {
+        let _ = app.notification().builder().title(title).body(body).show();
+    }
+}
+
+#[cfg(not(windows))]
+fn show_notification(app: &AppHandle, title: &str, body: &str, _target: Value) {
+    let _ = app.notification().builder().title(title).body(body).show();
+}
+
 fn notify(app: &AppHandle, s: &Session, muted: &AtomicBool, ev: &Value) {
     if muted.load(Relaxed) {
         return;
@@ -118,6 +178,9 @@ fn notify(app: &AppHandle, s: &Session, muted: &AtomicBool, ev: &Value) {
         return;
     }
     let ch = ev["channel"].as_str().unwrap_or("");
+    if s.muted_chans.lock().unwrap().contains(ch) {
+        return;
+    }
     let text = ev["text"].as_str().unwrap_or("");
     let (label, dm) = s
         .chans
@@ -150,7 +213,9 @@ fn notify(app: &AppHandle, s: &Session, muted: &AtomicBool, ev: &Value) {
         (sender, body)
     };
     let title = if dm { sender } else { format!("{sender} in #{label}") };
-    let _ = app.notification().builder().title(title).body(body).show();
+    // clicking the toast opens this conversation (and the thread, for replies)
+    let thread = ev["thread_ts"].as_str().filter(|t| Some(*t) != ev["ts"].as_str());
+    show_notification(app, &title, &body, json!({ "channel": ch, "thread_ts": thread }));
     if let (Some(w), false) = (win, focused) {
         let _ = w.request_user_attention(Some(UserAttentionType::Informational));
     }
@@ -203,6 +268,7 @@ async fn connect(app: AppHandle, state: State<'_, AppState>) -> Result<Value, St
     std::fs::create_dir_all(&dir).map_err(err)?;
     let team = me["team_id"].as_str().unwrap_or("team");
     let cache = Cache::open(dir.join(format!("{team}.db")).to_str().unwrap()).map_err(err)?;
+    let muted_path = dir.join(format!("{team}.muted.json"));
 
     let users: HashMap<String, String> = client
         .users()
@@ -221,6 +287,8 @@ async fn connect(app: AppHandle, state: State<'_, AppState>) -> Result<Value, St
         chans: Mutex::new(HashMap::new()),
         current: Mutex::new(String::new()),
         scanning: AtomicBool::new(false),
+        muted_chans: Mutex::new(load_muted(&muted_path)),
+        muted_path,
     });
     *state.session.lock().await = Some(session.clone());
 
@@ -371,7 +439,12 @@ async fn refresh_unread(app: AppHandle, state: State<'_, AppState>, channels: Op
     if s.scanning.swap(true, Relaxed) {
         return Ok(());
     }
-    let ids: Vec<String> = channels.unwrap_or_else(|| s.chans.lock().unwrap().keys().cloned().collect());
+    let muted = s.muted_chans.lock().unwrap().clone();
+    let ids: Vec<String> = channels
+        .unwrap_or_else(|| s.chans.lock().unwrap().keys().cloned().collect())
+        .into_iter()
+        .filter(|id| !muted.contains(id))
+        .collect();
     for id in ids.into_iter().take(300) {
         match s.client.is_unread(&id).await {
             Ok(unread) => {
@@ -533,7 +606,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             has_tokens, save_tokens, sign_out, connect, set_muted, set_current, conversations, history,
-            replies, send, react, edit_message, delete_message, mark_read, refresh_unread, set_unread,
+            replies, send, react, muted_channels, set_channel_muted, edit_message, delete_message, mark_read, refresh_unread, set_unread,
             user_names, emoji_list, upload, fetch_file, download_file
         ])
         .run(tauri::generate_context!())
@@ -561,5 +634,22 @@ mod tests {
     #[test]
     fn mpim_labels() {
         assert_eq!(mpim_label("mpdm-ann--bob--me-1"), "ann, bob, me");
+    }
+}
+
+#[cfg(test)]
+mod mute_tests {
+    use super::*;
+
+    #[test]
+    fn muted_set_roundtrips_and_survives_garbage() {
+        let path = std::env::temp_dir().join(format!("brisk-muted-test-{}.json", std::process::id()));
+        assert!(load_muted(&path).is_empty(), "missing file -> empty");
+        let set: HashSet<String> = ["C2", "C1"].iter().map(|s| s.to_string()).collect();
+        save_muted(&path, &set).unwrap();
+        assert_eq!(load_muted(&path), set);
+        std::fs::write(&path, "not json").unwrap();
+        assert!(load_muted(&path).is_empty(), "corrupt file -> empty, no crash");
+        let _ = std::fs::remove_file(&path);
     }
 }
