@@ -4,10 +4,10 @@ use brisk_core::{api::Client, cache::Cache, socket, types::*};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
         Arc, Mutex,
     },
 };
@@ -39,6 +39,9 @@ struct Session {
     /// Local to Brisk (Slack's API can't see or set mute), persisted per workspace.
     mute: Mutex<HashMap<String, String>>,
     mute_path: PathBuf,
+    /// keyword alerts + do-not-disturb, persisted per workspace
+    settings: Mutex<Settings>,
+    settings_path: PathBuf,
     /// followed threads with unread replies. Local to Brisk: Slack has no public thread-read API.
     threads: Mutex<Vec<ThreadUnread>>,
     threads_path: PathBuf,
@@ -54,6 +57,11 @@ struct Session {
 struct AppState {
     session: tokio::sync::Mutex<Option<Arc<Session>>>,
     muted: Arc<AtomicBool>,
+    /// background tasks of the current connection (realtime loop, DND ticker); aborted on re-connect/sign-out
+    tasks: Mutex<Vec<async_runtime::JoinHandle<()>>>,
+    /// what the tray shows
+    unread: AtomicU32,
+    dnd_active: AtomicBool,
 }
 
 fn err<E: std::fmt::Display>(e: E) -> String {
@@ -83,10 +91,14 @@ async fn save_tokens(user: String, app: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn sign_out() -> Result<(), String> {
+async fn sign_out(state: State<'_, AppState>) -> Result<(), String> {
     for n in ["user", "app"] {
         let _ = secret(n)?.delete_credential();
     }
+    for t in state.tasks.lock().unwrap().drain(..) {
+        t.abort();
+    }
+    *state.session.lock().await = None;
     Ok(())
 }
 
@@ -210,7 +222,8 @@ fn on_reply(app: AppHandle, s: Arc<Session>, muted: Arc<AtomicBool>, ev: Value) 
             return;
         }
         let mode = s.mute.lock().unwrap().get(&ch).cloned();
-        let direct = ev["text"].as_str().is_some_and(|t| t.contains(&format!("<@{}>", s.me)));
+        let direct = ev["text"].as_str().is_some_and(|t| t.contains(&format!("<@{}>", s.me)))
+            || ev["brisk_keyword"].is_string();   // a keyword hit counts like an @mention
         match mode.as_deref() {
             Some("muted") => return,
             Some("mentions") if !direct => return,
@@ -278,8 +291,13 @@ async fn set_viewing_thread(state: State<'_, AppState>, channel: Option<String>,
 
 // ---------- events: cache upkeep + desktop notifications ----------
 
-/// Slack mrkdwn -> plain text for a notification body.
+/// Slack mrkdwn -> plain text for a notification body (first 200 chars).
 fn plain(text: &str, users: &HashMap<String, String>) -> String {
+    unmrkdwn(text, users).chars().take(200).collect()
+}
+
+/// Slack mrkdwn -> plain text: mentions become @names, links become their label.
+fn unmrkdwn(text: &str, users: &HashMap<String, String>) -> String {
     let mut out = String::new();
     let mut rest = text;
     while let Some(i) = rest.find('<') {
@@ -305,7 +323,176 @@ fn plain(text: &str, users: &HashMap<String, String>) -> String {
         rest = &after[j + 1..];
     }
     out.push_str(rest);
-    out.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&").chars().take(200).collect()
+    out.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+}
+
+// ---------- keyword alerts + do-not-disturb ----------
+
+const MAX_KEYWORDS: usize = 50;
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+struct Dnd {
+    enabled: bool,
+    /// "HH:MM" local time; the window may cross midnight (22:00 -> 08:00)
+    start: String,
+    end: String,
+    /// days the window *starts* on, 0 = Sunday .. 6 = Saturday
+    days: Vec<u8>,
+    /// let direct messages through while paused
+    allow_dms: bool,
+    /// unix seconds; paused until then regardless of the schedule
+    snooze_until: Option<i64>,
+}
+
+impl Default for Dnd {
+    fn default() -> Self {
+        Self { enabled: false, start: "22:00".into(), end: "08:00".into(), days: (0..7).collect(), allow_dms: false, snooze_until: None }
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Settings {
+    keywords: Vec<String>,
+    dnd: Dnd,
+}
+
+fn parse_hm(s: &str) -> Option<u32> {
+    let (h, m) = s.split_once(':')?;
+    let (h, m): (u32, u32) = (h.parse().ok()?, m.parse().ok()?);
+    (h < 24 && m < 60).then_some(h * 60 + m)
+}
+
+impl Settings {
+    /// Cleans up user input: trims/dedupes keywords (case-insensitive), validates times and days.
+    fn normalized(mut self) -> Self {
+        let mut seen = HashSet::new();
+        self.keywords = self
+            .keywords
+            .iter()
+            .map(|k| k.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|k| !k.is_empty() && k.chars().count() <= 60 && seen.insert(k.to_lowercase()))
+            .take(MAX_KEYWORDS)
+            .collect();
+        let d = Dnd::default();
+        let hm = |v: &str, fallback: String| parse_hm(v).map_or(fallback, |m| format!("{:02}:{:02}", m / 60, m % 60));
+        self.dnd.start = hm(&self.dnd.start, d.start);
+        self.dnd.end = hm(&self.dnd.end, d.end);
+        self.dnd.days.retain(|&x| x <= 6);
+        self.dnd.days.sort_unstable();
+        self.dnd.days.dedup();
+        self
+    }
+}
+
+/// Is "do not disturb" in effect? `minutes` = minutes since local midnight, `weekday` 0 = Sunday.
+fn dnd_active(d: &Dnd, minutes: u32, weekday: u8, now: i64) -> bool {
+    if d.snooze_until.is_some_and(|u| u > now) {
+        return true;
+    }
+    if !d.enabled {
+        return false;
+    }
+    let (Some(start), Some(end)) = (parse_hm(&d.start), parse_hm(&d.end)) else { return false };
+    if start == end {
+        return false;
+    }
+    let today = d.days.contains(&weekday);
+    let yesterday = d.days.contains(&((weekday + 6) % 7));
+    if start < end {
+        today && (start..end).contains(&minutes)
+    } else {
+        // crosses midnight: the evening half belongs to today, the morning half to yesterday's window
+        (today && minutes >= start) || (yesterday && minutes < end)
+    }
+}
+
+fn dnd_now(s: &Session) -> bool {
+    use chrono::{Datelike, Local, Timelike};
+    let n = Local::now();
+    let d = s.settings.lock().unwrap().dnd.clone();
+    dnd_active(&d, n.hour() * 60 + n.minute(), n.weekday().num_days_from_sunday() as u8, n.timestamp())
+}
+
+/// First keyword found in `text` as a whole word/phrase (case-insensitive). Edges that aren't
+/// letters/digits (like "#" in "order #") don't need a word boundary.
+fn keyword_hit<'a>(text: &str, keywords: &'a [String]) -> Option<&'a str> {
+    let hay = text.to_lowercase();
+    for k in keywords {
+        let needle = k.trim().to_lowercase();
+        let (Some(first), Some(last)) = (needle.chars().next(), needle.chars().last()) else { continue };
+        let mut from = 0;
+        while let Some(i) = hay[from..].find(&needle) {
+            let (start, end) = (from + i, from + i + needle.len());
+            let before_ok = !first.is_alphanumeric() || !hay[..start].chars().next_back().is_some_and(char::is_alphanumeric);
+            let after_ok = !last.is_alphanumeric() || !hay[end..].chars().next().is_some_and(char::is_alphanumeric);
+            if before_ok && after_ok {
+                return Some(k.as_str());
+            }
+            from = start + first.len_utf8();
+        }
+    }
+    None
+}
+
+/// Tags a live message event with the keyword it matched (`brisk_keyword`) so the notifier and
+/// the UI agree on what counts as a hit.
+fn annotate_keyword(s: &Session, ev: &mut Value) {
+    if ev["type"] != "message" || ev["user"].as_str() == Some(s.me.as_str()) {
+        return;
+    }
+    let text = ev["text"].as_str().unwrap_or("").to_string();
+    let keywords = s.settings.lock().unwrap().keywords.clone();
+    if text.is_empty() || keywords.is_empty() {
+        return;
+    }
+    let plain_text = unmrkdwn(&text, &s.users.lock().unwrap());
+    if let Some(k) = keyword_hit(&plain_text, &keywords) {
+        ev["brisk_keyword"] = json!(k);
+    }
+}
+
+#[tauri::command]
+async fn get_settings(state: State<'_, AppState>) -> Result<Settings, String> {
+    Ok(session(&state).await?.settings.lock().unwrap().clone())
+}
+
+#[tauri::command]
+async fn save_settings(app: AppHandle, state: State<'_, AppState>, settings: Settings) -> Result<Settings, String> {
+    let s = session(&state).await?;
+    let clean = settings.normalized();
+    *s.settings.lock().unwrap() = clean.clone();
+    save_json(&s.settings_path, &clean).map_err(err)?;
+    refresh_dnd(&app, &s, true);
+    Ok(clean)
+}
+
+/// Recomputes do-not-disturb; on a change (or `force`) tells the UI and updates the tray tooltip.
+fn refresh_dnd(app: &AppHandle, s: &Session, force: bool) {
+    let active = dnd_now(s);
+    let st = app.state::<AppState>();
+    let changed = st.dnd_active.swap(active, Relaxed) != active;
+    if changed || force {
+        let snooze = s.settings.lock().unwrap().dnd.snooze_until;
+        let _ = app.emit("dnd-state", json!({ "active": active, "snooze_until": snooze }));
+        update_tray(app);
+    }
+}
+
+fn update_tray(app: &AppHandle) {
+    let st = app.state::<AppState>();
+    let (n, dnd) = (st.unread.load(Relaxed), st.dnd_active.load(Relaxed));
+    if let Some(tray) = app.tray_by_id("tray") {
+        let mut tip = if n > 0 { format!("Brisk — {n} unread") } else { "Brisk".to_string() };
+        if dnd {
+            tip.push_str(" · Do not disturb");
+        }
+        let _ = tray.set_tooltip(Some(tip));
+        if let Ok(img) = Image::from_bytes(if n > 0 { TRAY_ICON_UNREAD } else { TRAY_ICON }) {
+            let _ = tray.set_icon(Some(img));
+        }
+    }
 }
 
 /// Windows: a native toast whose click brings Brisk forward and tells the UI where to go.
@@ -349,9 +536,10 @@ fn notify(app: &AppHandle, s: &Session, muted: &AtomicBool, ev: &Value, followed
     }
     let ch = ev["channel"].as_str().unwrap_or("");
     let text = ev["text"].as_str().unwrap_or("");
+    let keyword = ev["brisk_keyword"].as_str();
     match s.mute.lock().unwrap().get(ch).map(String::as_str) {
         Some("muted") => return,
-        Some("mentions") if !text.contains(&format!("<@{}>", s.me)) => return,
+        Some("mentions") if keyword.is_none() && !text.contains(&format!("<@{}>", s.me)) => return,
         _ => {}
     }
     let (label, dm) = s
@@ -363,7 +551,11 @@ fn notify(app: &AppHandle, s: &Session, muted: &AtomicBool, ev: &Value, followed
         .unwrap_or_else(|| (String::new(), ch.starts_with('D')));
     let mention = text.contains(&format!("<@{}>", s.me))
         || ["<!channel>", "<!here>", "<!everyone>"].iter().any(|t| text.contains(t));
-    if !(dm || mention || followed) {
+    if !(dm || mention || followed || keyword.is_some()) {
+        return;
+    }
+    // do not disturb: no toast, no taskbar flash (badges still update); DMs optionally break through
+    if dnd_now(s) && !(dm && s.settings.lock().unwrap().dnd.allow_dms) {
         return;
     }
     let win = app.get_webview_window("main");
@@ -384,7 +576,9 @@ fn notify(app: &AppHandle, s: &Session, muted: &AtomicBool, ev: &Value, followed
         }
         (sender, body)
     };
-    let title = if dm {
+    let title = if let (Some(k), false) = (keyword, dm) {
+        format!("{sender} in #{label} · “{k}”")
+    } else if dm {
         sender
     } else if followed {
         format!("{sender} replied in a thread in #{label}")
@@ -453,6 +647,7 @@ async fn connect(app: AppHandle, state: State<'_, AppState>) -> Result<Value, St
     let cache = Cache::open(dir.join(format!("{team}.db")).to_str().unwrap()).map_err(err)?;
     let mute_path = dir.join(format!("{team}.muted.json"));
     let threads_path = dir.join(format!("{team}.threads.json"));
+    let settings_path = dir.join(format!("{team}.settings.json"));
 
     let users: HashMap<String, String> = client
         .users()
@@ -473,17 +668,34 @@ async fn connect(app: AppHandle, state: State<'_, AppState>) -> Result<Value, St
         scanning: AtomicBool::new(false),
         mute: Mutex::new(load_mutes(&mute_path)),
         mute_path,
+        settings: Mutex::new(load_json::<Settings>(&settings_path).normalized()),
+        settings_path,
         threads: Mutex::new(load_json(&threads_path)),
         threads_path,
         following: Mutex::new(HashMap::new()),
         viewing_thread: Mutex::new(None),
     });
     *state.session.lock().await = Some(session.clone());
+    for t in state.tasks.lock().unwrap().drain(..) {
+        t.abort(); // a previous connection (sign-out/sign-in) must not keep running
+    }
+
+    // Do-not-disturb: re-evaluate the schedule every 20s so the UI/tray flip on time.
+    let ticker = {
+        let (app, session) = (app.clone(), session.clone());
+        async_runtime::spawn(async move {
+            refresh_dnd(&app, &session, true);
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+                refresh_dnd(&app, &session, false);
+            }
+        })
+    };
 
     // Realtime loop: reconnects forever, with a short backoff on errors.
     let socket_client = Client::new(app_tok);
     let muted = state.muted.clone();
-    async_runtime::spawn(async move {
+    let realtime = async_runtime::spawn(async move {
         loop {
             match socket_client.socket_url().await {
                 Ok(url) => {
@@ -491,7 +703,8 @@ async fn connect(app: AppHandle, state: State<'_, AppState>) -> Result<Value, St
                     let fwd = {
                         let (app, session, muted) = (app.clone(), session.clone(), muted.clone());
                         async_runtime::spawn(async move {
-                            while let Some(ev) = rx.recv().await {
+                            while let Some(mut ev) = rx.recv().await {
+                                annotate_keyword(&session, &mut ev);
                                 handle_event(&app, &session, &muted, &ev);
                                 let _ = app.emit("slack-event", ev);
                             }
@@ -505,6 +718,8 @@ async fn connect(app: AppHandle, state: State<'_, AppState>) -> Result<Value, St
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
     });
+
+    state.tasks.lock().unwrap().extend([realtime, ticker]);
 
     Ok(json!({ "team": me["team"], "user": me["user"], "user_id": me["user_id"], "url": me["url"] }))
 }
@@ -658,14 +873,9 @@ fn show_main(app: &AppHandle) {
 }
 
 #[tauri::command]
-fn set_unread(app: AppHandle, count: u32) {
-    if let Some(tray) = app.tray_by_id("tray") {
-        let tip = if count > 0 { format!("Brisk — {count} unread") } else { "Brisk".to_string() };
-        let _ = tray.set_tooltip(Some(tip));
-        if let Ok(img) = Image::from_bytes(if count > 0 { TRAY_ICON_UNREAD } else { TRAY_ICON }) {
-            let _ = tray.set_icon(Some(img));
-        }
-    }
+fn set_unread(app: AppHandle, state: State<'_, AppState>, count: u32) {
+    state.unread.store(count, Relaxed);
+    update_tray(&app);
 }
 
 #[tauri::command]
@@ -794,7 +1004,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             has_tokens, save_tokens, sign_out, connect, set_muted, set_current, conversations, history,
-            replies, send, react, mute_modes, set_channel_mute, unread_threads, mark_thread_read, set_viewing_thread, edit_message, delete_message, mark_read, refresh_unread, set_unread,
+            replies, send, react, get_settings, save_settings, mute_modes, set_channel_mute, unread_threads, mark_thread_read, set_viewing_thread, edit_message, delete_message, mark_read, refresh_unread, set_unread,
             user_names, emoji_list, upload, fetch_file, download_file
         ])
         .run(tauri::generate_context!())
@@ -881,5 +1091,104 @@ mod mute_tests {
         }
         assert_eq!(l.len(), THREAD_CAP);
         assert!(l.iter().all(|t| t.channel == "C9"), "oldest entries are evicted first");
+    }
+}
+
+#[cfg(test)]
+mod alert_tests {
+    use super::*;
+
+    fn kw(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn keywords_match_whole_words_case_insensitively() {
+        let k = kw(&["refund", "order #", "net 30"]);
+        assert_eq!(keyword_hit("Customer wants a REFUND today", &k), Some("refund"));
+        assert_eq!(keyword_hit("refunds are slow", &k), None, "no partial-word hits");
+        assert_eq!(keyword_hit("prefund", &k), None);
+        assert_eq!(keyword_hit("Refund.", &k), Some("refund"), "punctuation is a boundary");
+        assert_eq!(keyword_hit("see order #1234", &k), Some("order #"), "non-alnum edge needs no boundary");
+        assert_eq!(keyword_hit("terms are Net  30", &k), None, "internal spacing must match");
+        assert_eq!(keyword_hit("terms are net 30 days", &k), Some("net 30"));
+        assert_eq!(keyword_hit("nothing here", &k), None);
+        assert_eq!(keyword_hit("anything", &[]), None);
+    }
+
+    #[test]
+    fn keyword_match_finds_later_occurrence_and_handles_unicode() {
+        assert_eq!(keyword_hit("prefund then refund", &kw(&["refund"])), Some("refund"), "skips a bad first match");
+        assert_eq!(keyword_hit("Café menu", &kw(&["café"])), Some("café"));
+        assert_eq!(keyword_hit("İstanbul order", &kw(&["order"])), Some("order"));
+        assert_eq!(keyword_hit("x", &kw(&[""])), None, "empty keyword never matches");
+    }
+
+    #[test]
+    fn settings_are_cleaned_up() {
+        let s = Settings {
+            keywords: kw(&["  Refund ", "refund", "", "big   order", &"x".repeat(61)]),
+            dnd: Dnd { start: "25:00".into(), end: "7:5".into(), days: vec![6, 1, 9, 1], ..Default::default() },
+        }
+        .normalized();
+        assert_eq!(s.keywords, ["Refund", "big order"]);
+        assert_eq!((s.dnd.start.as_str(), s.dnd.end.as_str()), ("22:00", "07:05"), "bad time -> default, short time -> padded");
+        assert_eq!(s.dnd.days, [1, 6]);
+    }
+
+    #[test]
+    fn partial_settings_files_load_with_defaults() {
+        let s: Settings = serde_json::from_str(r#"{"keywords":["a"]}"#).unwrap();
+        assert_eq!((s.keywords.len(), s.dnd.enabled, s.dnd.days.len()), (1, false, 7));
+        assert!(serde_json::from_str::<Settings>(r#"{"dnd":{"enabled":true}}"#).unwrap().dnd.enabled);
+    }
+
+    fn dnd(start: &str, end: &str, days: &[u8]) -> Dnd {
+        Dnd { enabled: true, start: start.into(), end: end.into(), days: days.to_vec(), ..Default::default() }
+    }
+    const T: fn(u32, u32) -> u32 = |h, m| h * 60 + m;
+
+    #[test]
+    fn same_day_window() {
+        let d = dnd("12:00", "13:30", &[1, 2, 3, 4, 5]);
+        assert!(dnd_active(&d, T(12, 0), 3, 0));
+        assert!(dnd_active(&d, T(13, 29), 3, 0));
+        assert!(!dnd_active(&d, T(13, 30), 3, 0), "end is exclusive");
+        assert!(!dnd_active(&d, T(11, 59), 3, 0));
+        assert!(!dnd_active(&d, T(12, 30), 0, 0), "Sunday isn't scheduled");
+    }
+
+    #[test]
+    fn overnight_window_belongs_to_the_day_it_starts_on() {
+        // Mon-Fri evenings 22:00 -> 07:00
+        let d = dnd("22:00", "07:00", &[1, 2, 3, 4, 5]);
+        assert!(dnd_active(&d, T(23, 0), 1, 0), "Monday night");
+        assert!(dnd_active(&d, T(6, 59), 2, 0), "Tuesday early morning: Monday's window");
+        assert!(!dnd_active(&d, T(7, 0), 2, 0));
+        assert!(!dnd_active(&d, T(23, 0), 6, 0), "Saturday night isn't scheduled");
+        assert!(dnd_active(&d, T(3, 0), 6, 0), "Saturday 3am: Friday's window runs through the night");
+        assert!(!dnd_active(&d, T(3, 0), 0, 0), "Sunday 3am: Saturday isn't scheduled");
+    }
+
+    #[test]
+    fn overnight_friday_window_runs_into_saturday_morning() {
+        let d = dnd("22:00", "07:00", &[5]);
+        assert!(dnd_active(&d, T(22, 30), 5, 0));
+        assert!(dnd_active(&d, T(3, 0), 6, 0), "Saturday 3am is Friday's window");
+        assert!(!dnd_active(&d, T(3, 0), 5, 0), "Friday 3am is Thursday's: not scheduled");
+        assert!(dnd_active(&dnd("22:00", "07:00", &[6]), T(3, 0), 0, 0), "Saturday window ends Sunday morning");
+        assert!(dnd_active(&dnd("22:00", "07:00", &[0]), T(3, 0), 1, 0), "Sunday window ends Monday (week wraps)");
+    }
+
+    #[test]
+    fn snooze_beats_everything_and_disabled_means_off() {
+        let mut d = dnd("22:00", "07:00", &[]);
+        d.enabled = false;
+        assert!(!dnd_active(&d, T(23, 0), 1, 100));
+        d.snooze_until = Some(200);
+        assert!(dnd_active(&d, T(12, 0), 1, 100), "snoozed even though schedule is off");
+        assert!(!dnd_active(&d, T(12, 0), 1, 200), "snooze expires");
+        assert!(!dnd_active(&dnd("09:00", "09:00", &[0, 1, 2, 3, 4, 5, 6]), T(9, 0), 1, 0), "empty window");
+        assert!(!dnd_active(&dnd("bogus", "07:00", &[1]), T(3, 0), 1, 0));
     }
 }

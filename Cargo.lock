@@ -313,6 +313,7 @@ name = "brisk-app"
 version = "0.1.0"
 dependencies = [
  "brisk-core",
+ "chrono",
  "keyring",
  "serde",
  "serde_json",

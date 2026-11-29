@@ -33,7 +33,8 @@ Tokens go in Windows Credential Manager (not plain files).
    [x] Tray icon (hide-to-tray, unread badge), read-state sync, edit/delete
    [x] Per-channel mute (local to Brisk), notification click-through (Windows toasts)
    [x] Thread read state (local, followed threads), mentions-only mute mode
-   [ ] Sync mute/thread-read with Slack (no public API), keyword alerts, scheduled do-not-disturb
+   [x] Keyword alerts, scheduled do-not-disturb + snooze
+   [ ] Sync mute/thread-read/DND with Slack (no public API), true list-virtualization, search, edit history
 5. [ ] Search, quick switcher, multi-workspace
 6. [ ] Windows installer (MSI via GitHub Actions), auto-update, memory/startup benchmarks vs Slack
 

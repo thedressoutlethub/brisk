@@ -78,3 +78,24 @@ textarea.edit{width:100%;padding:6px 8px;border:1px solid var(--sel);border-radi
 .ch.mentions{opacity:.8}
 .ch.thread{font-size:13px}
 .replies.unread{font-weight:700}
+
+/* settings dialog, do-not-disturb */
+.side-btn.on{background:#ffffff30;border-radius:4px}
+dialog#settings{border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--fg);width:min(540px,92vw);padding:18px 22px;max-height:90vh;overflow:auto}
+dialog#settings::backdrop{background:#0008}
+#settings header{display:flex;justify-content:space-between;align-items:center}
+#settings h2{margin:0;font-size:18px}
+#settings h3{margin:18px 0 4px;font-size:14px}
+.hint{color:var(--mute);font-size:12.5px;margin:2px 0 8px}
+#settings .row{display:flex;gap:8px;align-items:center}
+#settings .row input{flex:1;padding:6px 8px;border:1px solid var(--line);border-radius:6px;background:transparent;color:inherit;font:inherit}
+#settings input[type=time]{flex:0 0 auto}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.chip2{display:inline-flex;align-items:center;gap:4px;padding:2px 4px 2px 10px;border:1px solid var(--line);border-radius:14px;background:#8881}
+.chip2 button{background:none;color:var(--mute);padding:0 6px}
+.check{display:flex;gap:8px;align-items:center;margin:8px 0}
+#dnd-fields.off{opacity:.45}
+.days{display:flex;gap:6px;margin:10px 0}
+.day{width:30px;height:30px;padding:0;border-radius:50%;background:#8882;color:inherit}
+.day.on{background:var(--sel);color:#fff}
+#ctx button{white-space:nowrap}

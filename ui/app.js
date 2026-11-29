@@ -9,6 +9,8 @@ const S = {
   current: null, oldest: null, loading: false, done: false,
   msgs: new Map(),                 // ts -> message, current channel
   thread: null,                    // { channel, ts, msgs: Map }
+  settings: { keywords: [], dnd: { enabled: false, start: "22:00", end: "08:00", days: [0, 1, 2, 3, 4, 5, 6], allow_dms: false, snooze_until: null } },
+  dnd: { active: false, snooze_until: null },
   mute: {}, threads: [], unread: new Set(), marked: {}, lastUnreadCount: -1, lastScan: 0,
   muted: localStorage.getItem("muted") === "1",
 };
@@ -428,15 +430,19 @@ function drawChanMute() {
   b.onclick = () => { const r = b.getBoundingClientRect(); showCtx(r.right - 190, r.bottom + 4, c); };
 }
 
-function showCtx(x, y, c) {
-  const m = $("ctx"), cur = muteMode(c.id);
+function showMenu(x, y, items) {
+  const m = $("ctx");
   m.textContent = "";
-  for (const mode of c.is_dm ? ["all", "muted"] : ["all", "mentions", "muted"]) {   // DMs have no @mentions
-    m.append(btn((mode === cur ? "✓ " : "\u2003") + MODE_LABEL[mode], "", () => { hideCtx(); setMute(c, mode); }));
-  }
+  for (const it of items) m.append(btn(it.label, "", () => { hideCtx(); it.fn(); }));
   m.hidden = false;
-  m.style.left = Math.max(8, Math.min(x, innerWidth - 210)) + "px";
-  m.style.top = Math.min(y, innerHeight - 120) + "px";
+  m.style.left = Math.max(8, Math.min(x, innerWidth - 250)) + "px";
+  m.style.top = Math.max(8, Math.min(y, innerHeight - 40 - items.length * 32)) + "px";
+}
+
+function showCtx(x, y, c) {
+  const cur = muteMode(c.id);
+  const modes = c.is_dm ? ["all", "muted"] : ["all", "mentions", "muted"];   // DMs have no @mentions
+  showMenu(x, y, modes.map((mode) => ({ label: (mode === cur ? "✓ " : "\u2003") + MODE_LABEL[mode], fn: () => setMute(c, mode) })));
 }
 const hideCtx = () => { $("ctx").hidden = true; };
 document.addEventListener("mousedown", (e) => { if (!e.target.closest("#ctx")) hideCtx(); });
@@ -518,7 +524,7 @@ $("filter").addEventListener("keydown", (e) => {
 });
 document.addEventListener("keydown", (e) => { if (e.ctrlKey && e.key === "k") { e.preventDefault(); $("filter").focus(); } });
 
-function drawMute() { $("mute").textContent = S.muted ? "🔕" : "🔔"; $("mute").title = S.muted ? "Notifications off" : "Notifications on (DMs and @mentions)"; }
+function drawMute() { $("mute").textContent = S.muted ? "🔕" : "🔔"; $("mute").title = S.muted ? "Notifications off" : "Notifications on (DMs, @mentions, keywords, followed threads)"; }
 $("mute").onclick = () => {
   S.muted = !S.muted; localStorage.setItem("muted", S.muted ? "1" : "0");
   invoke("set_muted", { muted: S.muted }); drawMute();
@@ -557,7 +563,7 @@ function onEvent(ev) {
   if (ev.channel === S.current) { appendMsg(mainView(), ev); markRead(); }
   else if (ev.user !== S.me?.user_id && !isReply) {
     const mode = muteMode(ev.channel);
-    if (mode === "all" || (mode === "mentions" && mentionsMe(ev.text))) { S.unread.add(ev.channel); drawChannels(); }
+    if (mode === "all" || (mode === "mentions" && (mentionsMe(ev.text) || ev.brisk_keyword))) { S.unread.add(ev.channel); drawChannels(); }
   }
 }
 listen("slack-event", ({ payload }) => { try { onEvent(payload); } catch (e) { console.error(e); } });
@@ -582,6 +588,84 @@ listen("threads-changed", ({ payload }) => {
   if (v) for (const m of v.map.values()) if (m.reply_count) paint(v, m.ts);   // refresh "new" markers
 });
 
+// ---------- keyword alerts + do-not-disturb (local to Brisk) ----------
+const DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+
+async function saveSettings(mutate) {
+  const next = structuredClone(S.settings);
+  mutate(next);
+  try { S.settings = await invoke("save_settings", { settings: next }); }
+  catch (e) { toast("Couldn't save settings: " + e); }
+  drawSettings();
+}
+
+function drawSettings() {
+  const { keywords, dnd: d } = S.settings;
+  const list = $("kw-list"); list.textContent = "";
+  for (const k of keywords) {
+    const chip = document.createElement("span");
+    chip.className = "chip2"; chip.textContent = k;
+    const x = btn("✕", "Remove", () => saveSettings((s) => { s.keywords = s.keywords.filter((y) => y !== k); }));
+    chip.append(x); list.append(chip);
+  }
+  $("kw-empty").hidden = keywords.length > 0;
+  $("dnd-enabled").checked = d.enabled;
+  $("dnd-start").value = d.start; $("dnd-end").value = d.end;
+  $("dnd-dms").checked = d.allow_dms;
+  $("dnd-fields").classList.toggle("off", !d.enabled);
+  const days = $("dnd-days"); days.textContent = "";
+  "SMTWTFS".split("").forEach((l, i) => {
+    const b = btn(l, DAYS[i], () => saveSettings((s) => { const a = s.dnd.days; s.dnd.days = a.includes(i) ? a.filter((x) => x !== i) : [...a, i]; }));
+    b.classList.add("day"); if (d.days.includes(i)) b.classList.add("on");
+    days.append(b);
+  });
+}
+
+function openSettings() { drawSettings(); $("settings").showModal(); }
+$("open-settings").onclick = openSettings;
+$("kw-add").onclick = addKeywords;
+$("kw-input").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); addKeywords(); } });
+function addKeywords() {
+  const add = $("kw-input").value.split(",").map((x) => x.trim()).filter(Boolean);
+  if (!add.length) return;
+  $("kw-input").value = "";
+  saveSettings((s) => { s.keywords.push(...add); });
+}
+$("dnd-enabled").onchange = (e) => saveSettings((s) => { s.dnd.enabled = e.target.checked; });
+$("dnd-dms").onchange = (e) => saveSettings((s) => { s.dnd.allow_dms = e.target.checked; });
+$("dnd-start").onchange = (e) => e.target.value && saveSettings((s) => { s.dnd.start = e.target.value; });
+$("dnd-end").onchange = (e) => e.target.value && saveSettings((s) => { s.dnd.end = e.target.value; });
+
+const nowSec = () => Math.floor(Date.now() / 1000);
+function fmtWhen(sec) {
+  const d = new Date(sec * 1000), t = d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  return d.toDateString() === new Date().toDateString() ? t : `${d.toLocaleDateString([], { weekday: "short" })} ${t}`;
+}
+
+async function snooze(until) {
+  await saveSettings((s) => { s.dnd.snooze_until = until; });
+  toast(until ? "Notifications paused until " + fmtWhen(until) : "Notifications resumed");
+}
+
+$("dnd").onclick = () => {
+  const r = $("dnd").getBoundingClientRect(), snoozing = S.settings.dnd.snooze_until > nowSec();
+  const morning = new Date(); if (morning.getHours() >= 9) morning.setDate(morning.getDate() + 1); morning.setHours(9, 0, 0, 0);
+  const items = [30, 60, 120].map((m) => ({ label: `⏸ Pause for ${m < 60 ? m + " minutes" : m / 60 + (m === 60 ? " hour" : " hours")}`, fn: () => snooze(nowSec() + m * 60) }));
+  items.push({ label: `⏸ Pause until ${morning.getDate() === new Date().getDate() ? "" : "tomorrow "}9:00 AM`, fn: () => snooze(Math.floor(morning / 1000)) });
+  if (snoozing) items.push({ label: `▶ Resume notifications (paused until ${fmtWhen(S.settings.dnd.snooze_until)})`, fn: () => snooze(null) });
+  else if (S.dnd.active) items.push({ label: "🌙 Scheduled do not disturb is on — change…", fn: openSettings });
+  items.push({ label: "⚙ Settings…", fn: openSettings });
+  showMenu(r.left, r.bottom + 4, items);
+};
+
+function drawDnd() {
+  const b = $("dnd"), snoozing = S.dnd.snooze_until > nowSec();
+  b.classList.toggle("on", S.dnd.active);
+  b.title = !S.dnd.active ? "Pause notifications"
+    : snoozing ? `Paused until ${fmtWhen(S.dnd.snooze_until)}` : "Do not disturb (scheduled)";
+}
+listen("dnd-state", ({ payload }) => { S.dnd = payload; drawDnd(); });
+
 // ---------- toast ----------
 let toastTimer;
 function toast(msg, ms = 3500) {
@@ -602,6 +686,7 @@ async function start() {
   invoke("set_muted", { muted: S.muted });
   invoke("emoji_list").then((m) => { S.custom = m || {}; }).catch(() => {});   // custom emoji load in the background
   S.names = await invoke("user_names");
+  S.settings = (await invoke("get_settings")) || S.settings;
   S.mute = (await invoke("mute_modes")) || {};
   S.threads = (await invoke("unread_threads")) || [];
   S.chans = await invoke("conversations");
