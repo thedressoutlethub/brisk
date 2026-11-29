@@ -7,10 +7,10 @@
   "app": {
     "withGlobalTauri": true,
     "windows": [
-      { "label": "main", "title": "Brisk", "width": 1100, "height": 720, "minWidth": 700, "minHeight": 480 }
+      { "label": "main", "title": "Brisk", "width": 1100, "height": 720, "minWidth": 700, "minHeight": 480, "dragDropEnabled": false }
     ],
     "security": {
-      "csp": "default-src 'self'; img-src 'self' data: https://*.slack-edge.com https://*.slack.com; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost"
+      "csp": "default-src 'self'; img-src 'self' blob: data: https://*.slack-edge.com https://*.slack.com; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost"
     }
   },
   "bundle": {

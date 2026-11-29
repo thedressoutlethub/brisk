@@ -3,113 +3,424 @@ const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 const $ = (id) => document.getElementById(id);
 
-const state = { me: null, names: {}, chans: [], current: null, oldest: null, loading: false, done: false, unread: new Set() };
+const MAX_UPLOAD = 100 * 1024 * 1024;
+const S = {
+  me: null, names: {}, chans: [], custom: {},
+  current: null, oldest: null, loading: false, done: false,
+  msgs: new Map(),                 // ts -> message, current channel
+  thread: null,                    // { channel, ts, msgs: Map }
+  unread: new Set(),
+  muted: localStorage.getItem("muted") === "1",
+};
 
-const esc = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+// ---------- emoji ----------
+const UNI = {};
+"+1 👍 -1 👎 thumbsup 👍 thumbsdown 👎 heart ❤️ blue_heart 💙 green_heart 💚 yellow_heart 💛 purple_heart 💜 broken_heart 💔 two_hearts 💕 joy 😂 smile 😄 grinning 😀 grin 😁 laughing 😆 sweat_smile 😅 wink 😉 blush 😊 slightly_smiling_face 🙂 upside_down_face 🙃 heart_eyes 😍 sunglasses 😎 thinking_face 🤔 relieved 😌 neutral_face 😐 expressionless 😑 roll_eyes 🙄 hugging_face 🤗 zany_face 🤪 partying_face 🥳 face_with_monocle 🧐 nerd_face 🤓 sleeping 😴 mask 😷 sob 😭 cry 😢 disappointed 😞 slightly_frowning_face 🙁 angry 😠 rage 😡 scream 😱 skull 💀 ghost 👻 see_no_evil 🙈 hear_no_evil 🙉 speak_no_evil 🙊 pray 🙏 clap 👏 raised_hands 🙌 ok_hand 👌 wave 👋 muscle 💪 point_up 👆 point_down 👇 point_left 👈 point_right 👉 raised_hand ✋ v ✌️ crossed_fingers 🤞 handshake 🤝 writing_hand ✍️ facepalm 🤦 shrug 🤷 raising_hand 🙋 eyes 👀 brain 🧠 tada 🎉 confetti_ball 🎊 fire 🔥 sparkles ✨ star ⭐ zap ⚡ boom 💥 rocket 🚀 trophy 🏆 medal 🏅 gift 🎁 100 💯 white_check_mark ✅ heavy_check_mark ✔️ x ❌ warning ⚠️ question ❓ exclamation ❗ heavy_plus_sign ➕ heavy_minus_sign ➖ arrow_up ⬆️ arrow_down ⬇️ red_circle 🔴 large_green_circle 🟢 large_yellow_circle 🟡 white_circle ⚪ ok 🆗 new 🆕 sos 🆘 bulb 💡 memo 📝 calendar 📅 package 📦 truck 🚚 dress 👗 shopping_bags 🛍️ moneybag 💰 dollar 💵 credit_card 💳 chart_with_upwards_trend 📈 chart_with_downwards_trend 📉 mag 🔍 lock 🔒 key 🔑 bell 🔔 hourglass ⏳ alarm_clock ⏰ coffee ☕ pizza 🍕 beer 🍺 sunny ☀️ rainbow 🌈 bug 🐛"
+  .split(" ").forEach((tok, i, a) => { if (i % 2 === 0) UNI[tok] = a[i + 1]; });
 
-// Slack mrkdwn -> safe HTML. Input is escaped first; only whitelisted tags are produced.
+const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+
+function emojiHtml(name) {
+  name = name.split("::")[0];
+  let v = S.custom[name];
+  for (let i = 0; typeof v === "string" && v.startsWith("alias:") && i < 5; i++) {
+    const a = v.slice(6);
+    if (UNI[a]) return UNI[a];
+    v = S.custom[a];
+  }
+  if (typeof v === "string" && v.startsWith("https://")) return `<img class="emoji" alt=":${esc(name)}:" src="${esc(v)}">`;
+  return UNI[name] || `:${esc(name)}:`;
+}
+
+// Slack mrkdwn -> safe HTML. Everything is escaped first; only our own tags are produced.
 function render(text) {
   let h = esc(text);
-  h = h.replace(/&lt;@([UW][A-Z0-9]+)(?:\|[^&]*?)?&gt;/g, (_, id) => `<span class="mention">@${esc(state.names[id] || id)}</span>`);
+  h = h.replace(/&lt;@([UW][A-Z0-9]+)(?:\|[^&]*?)?&gt;/g, (_, id) => `<span class="mention">@${esc(S.names[id] || id)}</span>`);
+  h = h.replace(/&lt;!(channel|here|everyone)&gt;/g, '<span class="mention">@$1</span>');
   h = h.replace(/&lt;#C[A-Z0-9]+\|([^&]+?)&gt;/g, '<span class="mention">#$1</span>');
-  h = h.replace(/&lt;(https?:\/\/[^|&]+?)(?:\|([^&]+?))?&gt;/g, (_, u, l) => `<a href="${u}" target="_blank" rel="noopener noreferrer">${l || u}</a>`);
+  h = h.replace(/&lt;(https?:\/\/[^|&\s]+?)(?:\|([^&]+?))?&gt;/g, (_, u, l) => `<a href="${u}" target="_blank" rel="noopener noreferrer">${l || u}</a>`);
   h = h.replace(/`([^`\n]+)`/g, "<code>$1</code>");
   h = h.replace(/(^|\W)\*([^*\n]+)\*(?=\W|$)/g, "$1<b>$2</b>");
   h = h.replace(/(^|\W)_([^_\n]+)_(?=\W|$)/g, "$1<i>$2</i>");
-  return h;
+  // :emoji: only in text between tags, never inside attributes
+  return h.split(/(<[^>]+>)/).map((p, i) => i % 2 ? p : p.replace(/:([a-z0-9_+\-]+(?:::skin-tone-\d)?):/g, (m, n) => { const e = emojiHtml(n); return e.startsWith(":") ? m : e; })).join("");
 }
 
-function msgEl(m) {
+// ---------- views ----------
+const mainView = () => S.current && { box: $("messages"), map: S.msgs, channel: S.current, thread: false };
+const threadView = () => S.thread && { box: $("thread-msgs"), map: S.thread.msgs, channel: S.thread.channel, thread: true };
+const views = () => [mainView(), threadView()].filter(Boolean);
+
+function paint(v, ts) {
+  const el = v.box.querySelector(`[data-ts="${ts}"]`);
+  if (!el) return;
+  const m = v.map.get(ts);
+  m ? el.replaceWith(msgEl(m, v)) : el.remove();
+}
+
+function appendMsg(v, m) {
+  if (v.map.has(m.ts)) return;
+  v.map.set(m.ts, m);
+  const atBottom = v.box.scrollHeight - v.box.scrollTop - v.box.clientHeight < 80;
+  v.box.append(msgEl(m, v));
+  if (atBottom) v.box.scrollTop = v.box.scrollHeight;
+}
+
+const btn = (label, title, fn) => { const b = document.createElement("button"); b.type = "button"; b.textContent = label; b.title = title; b.onclick = fn; return b; };
+
+function msgEl(m, v) {
   const d = document.createElement("div");
   d.className = "msg";
   d.dataset.ts = m.ts;
   const t = new Date(parseFloat(m.ts) * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
-  const who = esc(state.names[m.user] || m.user || "app");
+  const who = esc(S.names[m.user] || m.username || m.user || "app");
   d.innerHTML = `<span class="who">${who}</span><span class="ts">${t}</span><div class="body">${render(m.text || "")}</div>`;
+  for (const f of m.files || []) d.append(fileEl(f));
+  if (m.reactions?.length) d.append(reactionsEl(m, v));
+  if (!v.thread && m.reply_count) {
+    const a = document.createElement("a");
+    a.className = "replies";
+    a.textContent = `${m.reply_count} ${m.reply_count === 1 ? "reply" : "replies"}`;
+    a.onclick = () => openThread(m);
+    d.append(a);
+  }
+  const bar = document.createElement("div");
+  bar.className = "actions";
+  bar.append(btn("😀", "Add reaction", (e) => pickEmoji(e.currentTarget, (n) => toggle(v.channel, m.ts, n))));
+  if (!v.thread) bar.append(btn("💬", "Reply in thread", () => openThread(m)));
+  d.append(bar);
   return d;
 }
 
-async function showSetup(msg) {
-  $("main").hidden = true; $("setup").hidden = false; $("setup-error").textContent = msg || "";
+// ---------- reactions ----------
+function mutate(rs, name, user, add) {
+  const i = rs.findIndex((r) => r.name === name);
+  if (add) {
+    if (i < 0) rs.push({ name, count: 1, users: [user] });
+    else if (!rs[i].users.includes(user)) { rs[i].users.push(user); rs[i].count++; }
+  } else if (i >= 0) {
+    const r = rs[i], j = r.users.indexOf(user);
+    if (j >= 0) r.users.splice(j, 1);
+    r.count = Math.max(0, r.count - 1);
+    if (r.count === 0) rs.splice(i, 1);
+  }
 }
 
-async function start() {
+function applyReaction(channel, ts, name, user, add) {
+  for (const v of views()) {
+    if (v.channel !== channel) continue;
+    const m = v.map.get(ts);
+    if (!m) continue;
+    mutate((m.reactions ||= []), name, user, add);
+    paint(v, ts);
+  }
+}
+
+const findMsg = (channel, ts) => views().find((v) => v.channel === channel && v.map.has(ts))?.map.get(ts);
+
+async function toggle(channel, ts, name) {
+  const mine = !!findMsg(channel, ts)?.reactions?.find((r) => r.name === name)?.users.includes(S.me.user_id);
+  applyReaction(channel, ts, name, S.me.user_id, !mine);          // optimistic; the echo event is idempotent
+  try { await invoke("react", { channel, ts, name, add: !mine }); }
+  catch (e) { applyReaction(channel, ts, name, S.me.user_id, mine); toast("Reaction failed: " + e); }
+}
+
+function reactionsEl(m, v) {
+  const row = document.createElement("div");
+  row.className = "reactions";
+  for (const r of m.reactions) {
+    const b = document.createElement("button");
+    b.type = "button";
+    const mine = r.users.includes(S.me.user_id);
+    b.className = "pill" + (mine ? " mine" : "");
+    b.innerHTML = `${emojiHtml(r.name)} ${r.count}`;
+    b.title = r.users.slice(0, 10).map((u) => S.names[u] || u).join(", ") + (r.users.length > 10 ? "…" : "");
+    b.onclick = () => toggle(v.channel, m.ts, r.name);
+    row.append(b);
+  }
+  return row;
+}
+
+function pickEmoji(anchor, cb) {
+  const p = $("picker"), q = $("picker-q"), g = $("picker-grid");
+  const r = anchor.getBoundingClientRect();
+  p.style.left = Math.max(8, Math.min(r.left, innerWidth - 300)) + "px";
+  p.style.top = Math.max(8, Math.min(r.bottom + 4, innerHeight - 320)) + "px";
+  p.hidden = false;
+  const draw = () => {
+    const f = q.value.toLowerCase().replace(/:/g, "");
+    g.textContent = "";
+    for (const n of [...Object.keys(UNI), ...Object.keys(S.custom)].filter((n) => !f || n.includes(f)).slice(0, 160)) {
+      const b = document.createElement("button");
+      b.type = "button"; b.innerHTML = emojiHtml(n); b.title = ":" + n + ":";
+      b.onclick = () => { p.hidden = true; cb(n); };
+      g.append(b);
+    }
+  };
+  q.value = ""; q.oninput = draw; draw(); q.focus();
+}
+document.addEventListener("mousedown", (e) => {
+  const p = $("picker");
+  if (!p.hidden && !p.contains(e.target) && !e.target.closest(".actions") && !e.target.closest(".composer")) p.hidden = true;
+});
+
+// ---------- files ----------
+const fmtSize = (n) => n > 1e6 ? (n / 1e6).toFixed(1) + " MB" : Math.max(1, Math.round(n / 1e3)) + " KB";
+
+const blobs = new Map(); // url -> blob url; small LRU so memory stays bounded
+async function blobUrl(url, mime) {
+  if (blobs.has(url)) { const u = blobs.get(url); blobs.delete(url); blobs.set(url, u); return u; }
+  const buf = await invoke("fetch_file", { url });
+  const u = URL.createObjectURL(new Blob([buf], { type: mime || "image/png" }));
+  blobs.set(url, u);
+  if (blobs.size > 80) { const [k, old] = blobs.entries().next().value; blobs.delete(k); URL.revokeObjectURL(old); }
+  return u;
+}
+
+const lazy = new IntersectionObserver((entries) => {
+  for (const e of entries) {
+    if (!e.isIntersecting) continue;
+    lazy.unobserve(e.target);
+    blobUrl(e.target.dataset.src, e.target.dataset.mime).then((u) => (e.target.src = u)).catch(() => (e.target.alt = "⚠ couldn't load " + (e.target.alt || "image")));
+  }
+}, { rootMargin: "300px" });
+
+function fileEl(f) {
+  const d = document.createElement("div");
+  if ((f.mimetype || "").startsWith("image/") && f.thumb_360) {
+    const i = document.createElement("img");
+    i.className = "thumb"; i.alt = f.name || "image"; i.dataset.src = f.thumb_360;
+    i.onclick = () => lightbox(f);
+    lazy.observe(i);
+    d.append(i);
+  } else {
+    const a = document.createElement("a");
+    a.className = "chip";
+    a.textContent = `📎 ${f.name || "file"}${f.size ? ` (${fmtSize(f.size)})` : ""}`;
+    a.onclick = async () => {
+      if (!f.url_private) return toast("No download link for this file");
+      try { toast("Saved to " + await invoke("download_file", { url: f.url_private, name: f.name || "file" }), 6000); }
+      catch (e) { toast("Download failed: " + e); }
+    };
+    d.append(a);
+  }
+  return d;
+}
+
+async function lightbox(f) {
+  const o = document.createElement("div");
+  o.id = "lightbox";
+  const close = () => { o.remove(); document.removeEventListener("keydown", onKey); };
+  const onKey = (e) => e.key === "Escape" && close();
+  o.onclick = close; document.addEventListener("keydown", onKey);
+  const i = document.createElement("img");
+  i.alt = f.name || "";
+  o.append(i); document.body.append(o);
+  try { i.src = await blobUrl(f.url_private || f.thumb_360, f.mimetype); } catch (e) { close(); toast("Couldn't load image: " + e); }
+}
+
+async function uploadAll(files, ctx, ta) {
+  const c = ctx();
+  if (!c) return;
+  let comment = ta.value.trim();
+  if (comment) ta.value = "";
+  for (const f of files) {
+    const name = f.name || "image.png";
+    if (f.size > MAX_UPLOAD) { toast(`${name} is over 100 MB`); continue; }
+    toast(`Uploading ${name}…`, 0);
+    try {
+      const buf = new Uint8Array(await f.arrayBuffer());
+      await invoke("upload", buf, { headers: { "x-channel": c.channel, "x-filename": encodeURIComponent(name), "x-thread": c.threadTs || "", "x-comment": encodeURIComponent(comment) } });
+      toast("Uploaded " + name);
+    } catch (e) { toast("Upload failed: " + e, 6000); }
+    comment = "";
+  }
+}
+
+// ---------- composer ----------
+function buildComposer(form, ctx) {
+  form.innerHTML = `<button type="button" class="ico" title="Attach file">📎</button><button type="button" class="ico" title="Emoji">😀</button><textarea rows="1" placeholder="Message"></textarea><input type="file" multiple hidden>`;
+  const [attach, emo] = form.querySelectorAll("button"), ta = form.querySelector("textarea"), fi = form.querySelector("input");
+  attach.onclick = () => fi.click();
+  fi.onchange = async () => { const fs = [...fi.files]; fi.value = ""; await uploadAll(fs, ctx, ta); };
+  emo.onclick = () => pickEmoji(emo, (n) => { ta.value += `:${n}:`; ta.focus(); });
+  ta.addEventListener("keydown", async (e) => {
+    if (e.key !== "Enter" || e.shiftKey || e.isComposing) return;
+    e.preventDefault();
+    const text = ta.value.trim(), c = ctx();
+    if (!text || !c) return;
+    ta.value = "";
+    try { await invoke("send", { channel: c.channel, text, threadTs: c.threadTs || null }); }
+    catch (err) { ta.value = text; toast("Send failed: " + err); }
+  });
+  ta.addEventListener("paste", (e) => {
+    const files = [...(e.clipboardData?.files || [])];
+    if (files.length) { e.preventDefault(); uploadAll(files, ctx, ta); }
+  });
+  form.addEventListener("submit", (e) => e.preventDefault());
+  return ta;
+}
+
+const mainCtx = () => S.current && { channel: S.current };
+const threadCtx = () => S.thread && { channel: S.thread.channel, threadTs: S.thread.ts };
+const mainTa = buildComposer($("composer"), mainCtx);
+const threadTa = buildComposer($("thread-composer"), threadCtx);
+
+// drag & drop files onto the message areas
+for (const [id, ctx, ta] of [["messages", mainCtx, mainTa], ["thread-msgs", threadCtx, threadTa]]) {
+  const el = $(id);
+  el.addEventListener("dragover", (e) => { e.preventDefault(); document.body.classList.add("drop"); });
+  el.addEventListener("dragleave", () => document.body.classList.remove("drop"));
+  el.addEventListener("drop", (e) => { e.preventDefault(); document.body.classList.remove("drop"); uploadAll([...e.dataTransfer.files], ctx, ta); });
+}
+
+// ---------- threads ----------
+async function openThread(m) {
+  const ts = m.thread_ts || m.ts;
+  S.thread = { channel: S.current, ts, msgs: new Map() };
+  $("main").classList.add("thread-open");
+  $("thread").hidden = false;
+  $("thread-msgs").textContent = "";
   try {
-    state.me = await invoke("connect");
-  } catch (e) { return showSetup(String(e)); }
-  $("setup").hidden = true; $("main").hidden = false;
-  $("team").textContent = state.me.team;
-  state.names = await invoke("user_names");
-  state.chans = await invoke("conversations");
-  drawChannels();
+    const rs = await invoke("replies", { channel: S.thread.channel, ts });
+    if (!S.thread || S.thread.ts !== ts) return;
+    for (const r of rs) S.thread.msgs.set(r.ts, r);
+    const frag = document.createDocumentFragment(), v = threadView();
+    for (const r of S.thread.msgs.values()) frag.append(msgEl(r, v));
+    $("thread-msgs").append(frag);
+    $("thread-msgs").scrollTop = $("thread-msgs").scrollHeight;
+  } catch (e) { toast("Couldn't load thread: " + e); }
+  threadTa.focus();
 }
 
+function closeThread() {
+  S.thread = null;
+  $("thread").hidden = true;
+  $("main").classList.remove("thread-open");
+}
+$("thread-close").onclick = closeThread;
+
+// ---------- sidebar / channels ----------
 function drawChannels() {
   const q = $("filter").value.toLowerCase();
   const nav = $("channels"); nav.textContent = "";
   const frag = document.createDocumentFragment();
   let last = null;
-  for (const c of state.chans) {
+  for (const c of S.chans) {
     if (q && !c.label.toLowerCase().includes(q)) continue;
-    const sect = c.is_im ? "Direct messages" : "Channels";
+    const sect = c.is_dm ? "Direct messages" : "Channels";
     if (sect !== last) { const s = document.createElement("div"); s.className = "sect"; s.textContent = sect; frag.append(s); last = sect; }
     const el = document.createElement("div");
-    el.className = "ch" + (c.id === state.current ? " sel" : "") + (state.unread.has(c.id) ? " unread" : "");
-    el.textContent = (c.is_im ? "● " : c.is_private ? "🔒 " : "# ") + c.label;
+    el.className = "ch" + (c.id === S.current ? " sel" : "") + (S.unread.has(c.id) ? " unread" : "");
+    el.textContent = (c.is_dm ? "● " : c.is_private ? "🔒 " : "# ") + c.label;
     el.onclick = () => open(c);
     frag.append(el);
   }
   nav.append(frag);
+  document.title = S.unread.size ? `(${S.unread.size}) Brisk` : "Brisk";
 }
 
 async function open(c) {
-  state.current = c.id; state.oldest = null; state.done = false; state.unread.delete(c.id);
-  $("chan-title").textContent = (c.is_im ? "" : "# ") + c.label;
+  closeThread();
+  S.current = c.id; S.oldest = null; S.done = false; S.msgs = new Map(); S.unread.delete(c.id);
+  invoke("set_current", { channel: c.id }).catch(() => {});
+  $("chan-title").textContent = (c.is_dm ? "" : "# ") + c.label;
   $("composer").hidden = false; $("messages").textContent = "";
   drawChannels();
   await loadMore(true);
-  $("input").focus();
+  mainTa.focus();
 }
 
 // Pages backwards; keeps scroll position stable when prepending.
 async function loadMore(first) {
-  if (state.loading || state.done || !state.current) return;
-  state.loading = true;
-  const ch = state.current, box = $("messages");
+  if (S.loading || S.done || !S.current) return;
+  S.loading = true;
+  const ch = S.current, box = $("messages");
   try {
-    const page = await invoke("history", { channel: ch, before: state.oldest });
-    if (ch !== state.current) return;
-    if (!page.length) { state.done = true; return; }
-    state.oldest = page[page.length - 1].ts;
-    const prevH = box.scrollHeight;
-    const frag = document.createDocumentFragment();
-    for (const m of page.slice().reverse()) frag.append(msgEl(m));
+    const page = await invoke("history", { channel: ch, before: S.oldest });
+    if (ch !== S.current) return;
+    if (!page.length) { S.done = true; return; }
+    S.oldest = page[page.length - 1].ts;
+    const prevH = box.scrollHeight, frag = document.createDocumentFragment(), v = mainView();
+    for (const m of page.slice().reverse()) { S.msgs.set(m.ts, m); frag.append(msgEl(m, v)); }
     box.prepend(frag);
     box.scrollTop = first ? box.scrollHeight : box.scrollTop + (box.scrollHeight - prevH);
-  } finally { state.loading = false; }
+  } catch (e) { toast("Couldn't load messages: " + e); }
+  finally { S.loading = false; }
 }
-
 $("messages").addEventListener("scroll", (e) => { if (e.target.scrollTop < 200) loadMore(false); });
-
-$("composer").addEventListener("submit", (e) => e.preventDefault());
-$("input").addEventListener("keydown", async (e) => {
-  if (e.key !== "Enter" || e.shiftKey) return;
-  e.preventDefault();
-  const text = e.target.value.trim();
-  if (!text || !state.current) return;
-  e.target.value = "";
-  try { await invoke("send", { channel: state.current, text, threadTs: null }); }
-  catch (err) { e.target.value = text; alert("Send failed: " + err); }
-});
 
 $("filter").addEventListener("input", drawChannels);
 $("filter").addEventListener("keydown", (e) => {
-  if (e.key === "Enter") { const c = state.chans.find((c) => c.label.toLowerCase().includes($("filter").value.toLowerCase())); if (c) { $("filter").value = ""; open(c); } }
-  if (e.key === "Escape") { $("filter").value = ""; drawChannels(); $("input").focus(); }
+  if (e.key === "Enter") { const c = S.chans.find((c) => c.label.toLowerCase().includes($("filter").value.toLowerCase())); if (c) { $("filter").value = ""; open(c); } }
+  if (e.key === "Escape") { $("filter").value = ""; drawChannels(); mainTa.focus(); }
 });
 document.addEventListener("keydown", (e) => { if (e.ctrlKey && e.key === "k") { e.preventDefault(); $("filter").focus(); } });
 
+function drawMute() { $("mute").textContent = S.muted ? "🔕" : "🔔"; $("mute").title = S.muted ? "Notifications off" : "Notifications on (DMs and @mentions)"; }
+$("mute").onclick = () => {
+  S.muted = !S.muted; localStorage.setItem("muted", S.muted ? "1" : "0");
+  invoke("set_muted", { muted: S.muted }); drawMute();
+};
 $("signout").onclick = async () => { await invoke("sign_out"); location.reload(); };
+
+// ---------- live events ----------
+function upsert(channel, msg) {
+  for (const v of views()) if (v.channel === channel && v.map.has(msg.ts)) { v.map.set(msg.ts, msg); paint(v, msg.ts); }
+}
+function remove(channel, ts) {
+  for (const v of views()) if (v.channel === channel && v.map.delete(ts)) paint(v, ts);
+}
+
+function onEvent(ev) {
+  if (ev.type === "reaction_added" || ev.type === "reaction_removed") {
+    if (ev.item?.type === "message") applyReaction(ev.item.channel, ev.item.ts, ev.reaction, ev.user, ev.type === "reaction_added");
+    return;
+  }
+  if (ev.type !== "message") return;
+  if (ev.subtype === "message_changed") return upsert(ev.channel, ev.message);
+  if (ev.subtype === "message_deleted") return remove(ev.channel, ev.deleted_ts);
+  if (ev.subtype && !["file_share", "thread_broadcast", "bot_message"].includes(ev.subtype)) return;
+
+  const isReply = ev.thread_ts && ev.thread_ts !== ev.ts;
+  if (isReply) {
+    const t = S.thread;
+    if (t && t.channel === ev.channel && t.ts === ev.thread_ts) appendMsg(threadView(), ev);
+    const parent = ev.channel === S.current && S.msgs.get(ev.thread_ts);
+    if (parent) {
+      const seen = (parent._seen ||= new Set());
+      if (!seen.has(ev.ts)) { seen.add(ev.ts); parent.reply_count = (parent.reply_count || 0) + 1; paint(mainView(), parent.ts); }
+    }
+    if (ev.subtype !== "thread_broadcast") return;
+  }
+  if (ev.channel === S.current) appendMsg(mainView(), ev);
+  else if (ev.user !== S.me?.user_id && !isReply) { S.unread.add(ev.channel); drawChannels(); }
+}
+listen("slack-event", ({ payload }) => { try { onEvent(payload); } catch (e) { console.error(e); } });
+
+// ---------- toast ----------
+let toastTimer;
+function toast(msg, ms = 3500) {
+  const t = $("toast");
+  t.textContent = msg; t.hidden = false;
+  clearTimeout(toastTimer);
+  if (ms) toastTimer = setTimeout(() => (t.hidden = true), ms);
+}
+
+// ---------- startup ----------
+function showSetup(msg) { $("main").hidden = true; $("setup").hidden = false; $("setup-error").textContent = msg || ""; }
+
+async function start() {
+  try { S.me = await invoke("connect"); } catch (e) { return showSetup(String(e)); }
+  $("setup").hidden = true; $("main").hidden = false;
+  $("team").textContent = S.me.team;
+  drawMute();
+  invoke("set_muted", { muted: S.muted });
+  invoke("emoji_list").then((m) => { S.custom = m; }).catch(() => {});   // custom emoji load in the background
+  S.names = await invoke("user_names");
+  S.chans = await invoke("conversations");
+  drawChannels();
+}
 
 $("setup-form").addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -119,18 +430,6 @@ $("setup-form").addEventListener("submit", async (e) => {
     $("tok-user").value = $("tok-app").value = "";
     start();
   } catch (err) { $("setup-error").textContent = String(err); }
-});
-
-listen("slack-event", ({ payload: ev }) => {
-  if (ev.type !== "message" || ev.subtype) return;
-  if (ev.channel === state.current) {
-    const box = $("messages");
-    const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
-    box.append(msgEl(ev));
-    if (atBottom) box.scrollTop = box.scrollHeight;
-  } else if (ev.user !== state.me?.user_id) {
-    state.unread.add(ev.channel); drawChannels();
-  }
 });
 
 invoke("has_tokens").then((ok) => (ok ? start() : showSetup()));

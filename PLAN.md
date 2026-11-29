@@ -28,8 +28,9 @@ Tokens go in Windows Credential Manager (not plain files).
 ## Milestones
 1. [x] Core: API client, Socket Mode loop, SQLite cache
 2. [ ] Slack app manifest + OAuth/token setup flow, credential storage
-3. [ ] Tauri shell + sidebar/channel list/message view (virtualized)
-4. [ ] Composer (send, threads, reactions, uploads), notifications, tray
+3. [x] Tauri shell + sidebar/channel list/message view (paged, lazy-rendered; true virtualization still to do)
+4. [x] Composer, threads, reactions, uploads, desktop notifications (DMs + @mentions)
+   [ ] Tray icon, mark-as-read sync with Slack, edit/delete, per-channel mute
 5. [ ] Search, quick switcher, multi-workspace
 6. [ ] Windows installer (MSI via GitHub Actions), auto-update, memory/startup benchmarks vs Slack
 
