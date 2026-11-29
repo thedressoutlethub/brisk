@@ -1,0 +1,58 @@
+display_information:
+  name: Brisk
+  description: Fast lightweight desktop client for Slack
+features:
+  bot_user:
+    display_name: Brisk
+    always_online: false
+oauth_config:
+  scopes:
+    user:
+      - channels:history
+      - channels:read
+      - channels:write
+      - groups:history
+      - groups:read
+      - groups:write
+      - im:history
+      - im:read
+      - im:write
+      - mpim:history
+      - mpim:read
+      - mpim:write
+      - chat:write
+      - reactions:read
+      - reactions:write
+      - files:read
+      - files:write
+      - users:read
+      - users.profile:read
+      - users:read.email
+      - emoji:read
+      - search:read
+      - pins:read
+      - stars:read
+      - reminders:read
+      - reminders:write
+      - team:read
+      - usergroups:read
+    bot:
+      - chat:write
+settings:
+  event_subscriptions:
+    user_events:
+      - message.channels
+      - message.groups
+      - message.im
+      - message.mpim
+      - reaction_added
+      - reaction_removed
+      - channel_created
+      - channel_rename
+      - member_joined_channel
+      - user_change
+  interactivity:
+    is_enabled: false
+  org_deploy_enabled: false
+  socket_mode_enabled: true
+  token_rotation_enabled: false
