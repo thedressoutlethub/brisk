@@ -8,8 +8,9 @@
 ;   settings + cached messages + web profile .... the standard uninstaller, when "delete my data" is ticked
 ;   saved Slack sign-in (Credential Manager) .... brisk-app.exe --cleanup, then cmdkey as a fallback
 ;   start-with-Windows (Run key) ................ standard uninstaller + --cleanup
-;   notification / tray / app-cache records
-;   that Windows keeps about brisk-app.exe ...... removed below
+;   notification, tray, jump-list, start-up-notice,
+;   app-name and crash-dump records that Windows
+;   keeps about brisk-app.exe ................... removed below
 
 !include LogicLib.nsh
 
@@ -32,29 +33,6 @@
 !macroend
 
 ; ---------- uninstall ----------
-; Windows 11 remembers a "show this tray icon" preference per program, in
-; HKCU\Control Panel\NotifyIconSettings\<n> with the program's path inside. Remove ours.
-Function un.BriskForgetTrayIcons
-  StrLen $R3 "\${MAINBINARYNAME}.exe"
-  StrCpy $R0 0
-  ${Do}
-    ClearErrors
-    EnumRegKey $R1 HKCU "Control Panel\NotifyIconSettings" $R0
-    ${If} ${Errors}
-    ${OrIf} $R1 == ""
-      ${Break}
-    ${EndIf}
-    ReadRegStr $R2 HKCU "Control Panel\NotifyIconSettings\$R1" "ExecutablePath"
-    StrCpy $R4 $R2 "" -$R3
-    ${If} $R4 == "\${MAINBINARYNAME}.exe"
-      DeleteRegKey HKCU "Control Panel\NotifyIconSettings\$R1"
-      ; later keys shift down by one, so look at the same index again
-    ${Else}
-      IntOp $R0 $R0 + 1
-    ${EndIf}
-  ${Loop}
-FunctionEnd
-
 !macro NSIS_HOOK_PREUNINSTALL
   ${If} $UpdateMode <> 1
     ; Brisk lives in the tray, so it is usually running: close it first (asks, unless silent).
@@ -84,12 +62,40 @@ FunctionEnd
     ; Windows' per-app notification settings, created the first time Brisk showed a notification
     DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\${BUNDLEID}"
     DeleteRegKey HKCU "Software\Classes\AppUserModelId\${BUNDLEID}"
-    ; tray icon preference, and the name Windows cached for the program file
-    Call un.BriskForgetTrayIcons
+    ; bookkeeping Windows keeps for a program that shows a jump list / is set to start at sign-in
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Search\JumplistData" "${BUNDLEID}"
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\RunNotification" "StartupTNoti${PRODUCTNAME}"
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" "${PRODUCTNAME}"
+
+    ; Windows 11 remembers a "show this tray icon" preference per program, in
+    ; HKCU\Control Panel\NotifyIconSettings\<number> with the program's path inside. Remove ours.
+    ; (Inline rather than a Function: ${MAINBINARYNAME} only exists once the template has defined it.)
+    StrLen $R3 "\${MAINBINARYNAME}.exe"
+    StrCpy $R0 0
+    ${Do}
+      ClearErrors
+      EnumRegKey $R1 HKCU "Control Panel\NotifyIconSettings" $R0
+      ${If} ${Errors}
+      ${OrIf} $R1 == ""
+        ${Break}
+      ${EndIf}
+      ReadRegStr $R2 HKCU "Control Panel\NotifyIconSettings\$R1" "ExecutablePath"
+      StrCpy $R4 $R2 "" -$R3
+      ${If} $R4 == "\${MAINBINARYNAME}.exe"
+        DeleteRegKey HKCU "Control Panel\NotifyIconSettings\$R1"
+        ; later keys shift down by one, so look at the same index again
+      ${Else}
+        IntOp $R0 $R0 + 1
+      ${EndIf}
+    ${Loop}
+
+    ; the name Windows cached for the program file
     DeleteRegValue HKCU "Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\MuiCache" "$INSTDIR\${MAINBINARYNAME}.exe.FriendlyAppName"
     DeleteRegValue HKCU "Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\MuiCache" "$INSTDIR\${MAINBINARYNAME}.exe.ApplicationCompany"
     DeleteRegValue HKCU "Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Compatibility Assistant\Store" "$INSTDIR\${MAINBINARYNAME}.exe"
     DeleteRegValue HKCU "Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Compatibility Assistant\Persisted" "$INSTDIR\${MAINBINARYNAME}.exe"
+    ; crash dumps Windows Error Reporting may have saved for Brisk (only exist if something crashed)
+    Delete "$LOCALAPPDATA\CrashDumps\${MAINBINARYNAME}.exe.*.dmp"
 
     ${If} $DeleteAppDataCheckboxState = 1
       DetailPrint "Removing Brisk settings and cached messages..."

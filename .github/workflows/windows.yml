@@ -24,6 +24,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # includes the check that the onboarding wizard's embedded Slack manifest matches slack/manifest.yaml
       - run: cargo test -p brisk-core
+      - name: Installer scripts compile cleanly
+        run: |
+          sudo apt-get install -y -qq nsis
+          scripts/check-installer-hooks.sh
 
   windows:
     needs: test-core

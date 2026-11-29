@@ -37,6 +37,40 @@ function Check([string]$name, [bool]$ok, [string]$detail = '') {
 }
 function Section([string]$t) { Write-Host ""; Write-Host "=== $t ===" }
 
+# New-Item -Force on an existing registry key WIPES its values; only create keys that are missing.
+function EnsureKey([string]$path) { if (-not (Test-Path $path)) { New-Item -Path $path -Force | Out-Null } }
+
+$script:launches = @()
+$script:testStart = Get-Date
+$diagDir = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [IO.Path]::GetTempPath() }   # outside the profile, so the sweep ignores it
+# Starts Brisk with stderr captured (a Rust panic would be printed there) and remembers the process id.
+function Launch([string]$exe, [string]$arguments = '') {
+  $n = $script:launches.Count + 1
+  $err = Join-Path $diagDir "diag-$n.err"; $out = Join-Path $diagDir "diag-$n.out"
+  $splat = @{ FilePath = $exe; PassThru = $true; RedirectStandardError = $err; RedirectStandardOutput = $out }
+  if ($arguments) { $splat.ArgumentList = $arguments }
+  $p = Start-Process @splat
+  $script:launches += [pscustomobject]@{ N = $n; Id = $p.Id; Args = $arguments; Err = $err }
+  return $p
+}
+
+# Brisk must never crash: not while running, not when closed for an update, not when uninstalled.
+function CrashCheck([string]$phase) {
+  $dumps = @(Get-ChildItem (Join-Path $env:LOCALAPPDATA 'CrashDumps') -Filter 'brisk-app*' -ErrorAction SilentlyContinue)
+  $events = @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000, 1001, 1002; StartTime = $script:testStart } -ErrorAction SilentlyContinue |
+              Where-Object { $_.Message -match 'brisk-app' })
+  $ok = ($dumps.Count -eq 0 -and $events.Count -eq 0)
+  Check "Brisk did not crash ($phase)" $ok ''
+  if (-not $ok) {
+    $dumps | ForEach-Object { Write-Host "    crash dump: $($_.Name)  $($_.LastWriteTime)" }
+    $events | Select-Object -First 3 | ForEach-Object { Write-Host "    event $($_.Id) at $($_.TimeCreated):"; ($_.Message -split "`n" | Select-Object -First 14) | ForEach-Object { Write-Host "      $_" } }
+    foreach ($l in $script:launches) {
+      Write-Host "    launch #$($l.N) pid=$($l.Id) args='$($l.Args)'"
+      if (Test-Path $l.Err) { $t = (Get-Content $l.Err -Raw); if ($t) { Write-Host "      stderr: $t" } }
+    }
+  }
+}
+
 function CredExists([string]$target) {
   $list = (cmdkey /list | Out-String)
   return ($list -match [regex]::Escape($target))
@@ -61,11 +95,11 @@ function Seed([string]$exe) {
   cmdkey /generic:user.brisk /user:user /pass:xoxp-test | Out-Null
   cmdkey /generic:app.brisk /user:app /pass:xapp-test | Out-Null
   New-ItemProperty -Path $runKey -Name 'Brisk' -Value "`"$exe`" --minimized" -Force | Out-Null
-  New-Item -Path $notifKey -Force | Out-Null
+  EnsureKey $notifKey
   New-ItemProperty -Path $notifKey -Name 'ShowInActionCenter' -Value 1 -PropertyType DWord -Force | Out-Null
-  New-Item -Path "$trayRoot\777777771" -Force | Out-Null
+  EnsureKey "$trayRoot\777777771"
   New-ItemProperty -Path "$trayRoot\777777771" -Name 'ExecutablePath' -Value $exe -Force | Out-Null
-  New-Item -Path $muiKey -Force | Out-Null
+  EnsureKey $muiKey
   New-ItemProperty -Path $muiKey -Name "$exe.FriendlyAppName" -Value 'Brisk' -Force | Out-Null
 }
 
@@ -74,9 +108,9 @@ function SeedDecoys() {
   'keep me' | Set-Content (Join-Path $decoyDir 'data.txt')
   cmdkey /generic:other.app /user:u /pass:p | Out-Null
   New-ItemProperty -Path $runKey -Name 'OtherApp' -Value 'C:\Other\other.exe' -Force | Out-Null
-  New-Item -Path $decoyTray -Force | Out-Null
+  EnsureKey $decoyTray
   New-ItemProperty -Path $decoyTray -Name 'ExecutablePath' -Value 'C:\Other\other.exe' -Force | Out-Null
-  New-Item -Path $muiKey -Force | Out-Null
+  EnsureKey $muiKey
   New-ItemProperty -Path $muiKey -Name $decoyMuiName -Value 'Other' -Force | Out-Null
 }
 
@@ -96,9 +130,15 @@ function RemoveDecoys() {
   Remove-ItemProperty -Path $muiKey -Name $decoyMuiName -ErrorAction SilentlyContinue
 }
 
+function RunEntry() { return ($null -ne (Get-ItemProperty $runKey -Name 'Brisk' -ErrorAction SilentlyContinue)) }
+# settings + cached messages + saved sign-in (the start-with-Windows entry is separate: it goes with the program)
 function DataPresent() {
-  return ((Test-Path (Join-Path $roaming 'T1.db')) -and (CredExists 'user.brisk') -and (CredExists 'app.brisk') -and
-          ($null -ne (Get-ItemProperty $runKey -Name 'Brisk' -ErrorAction SilentlyContinue)))
+  return ((Test-Path (Join-Path $roaming 'T1.db')) -and (Test-Path (Join-Path $roaming 'T1.muted.json')) -and
+          (CredExists 'user.brisk') -and (CredExists 'app.brisk'))
+}
+function DataReport() {
+  return ("db=$(Test-Path (Join-Path $roaming 'T1.db')) muted=$(Test-Path (Join-Path $roaming 'T1.muted.json')) " +
+          "userCred=$(CredExists 'user.brisk') appCred=$(CredExists 'app.brisk') runEntry=$(RunEntry)")
 }
 
 function RunUninstaller([string]$dir, [string]$flags) {
@@ -165,14 +205,16 @@ Check 'Apps "Uninstall" ticks delete-my-data by default' ([string]$u.UninstallSt
 Check 'quiet uninstall (winget) deletes data too' (([string]$u.QuietUninstallString -match '/S') -and ([string]$u.QuietUninstallString -match '/DELETEAPPDATA')) ([string]$u.QuietUninstallString)
 
 Section '2. The app starts, runs once, and creates its web profile'
-$app = Start-Process -FilePath $exe -ArgumentList '--minimized' -PassThru
+$app = Launch $exe '--minimized'
 $profile = Join-Path $local 'EBWebView'
 Check 'web view profile is created' (WaitForFile $profile 40) $profile
 Check 'app is running' (-not $app.HasExited)
-$second = Start-Process -FilePath $exe -PassThru
+$second = Launch $exe
 $null = $second.WaitForExit(20000)
 Check 'a second launch hands over to the running copy' ($second.HasExited)
 Check 'still exactly one Brisk process' (@(Get-Process -Name $exeName -ErrorAction SilentlyContinue).Count -eq 1)
+Start-Sleep 3
+CrashCheck 'while running and on a second launch'
 
 Section '3. Plant what a signed-in user accumulates'
 Seed $exe
@@ -183,35 +225,40 @@ $code = Install @('/UPDATE')
 Check 'update exits 0' ($code -eq 0) "exit code $code"
 Start-Sleep 2
 Check 'running app was closed so files could be replaced' (@(Get-Process -Name $exeName -ErrorAction SilentlyContinue).Count -eq 0)
+CrashCheck 'when closed for an update'
 Check 'program still installed'  (Test-Path $exe)
 Check 'settings + cache + sign-in + autostart all kept' (DataPresent)
 Check 'shortcuts still there' ((Test-Path $startMenu) -and (Test-Path $desktop))
 
 Section '5. Uninstaller in update mode keeps everything (path the reinstall screen uses)'
 $null = Start-Process -FilePath (Join-Path $dir 'uninstall.exe') -ArgumentList "/S /UPDATE _?=$dir" -Wait -PassThru
-Check 'data kept by uninstall /UPDATE' (DataPresent)
+Check 'data kept by uninstall /UPDATE' (DataPresent) (DataReport)
+Check 'start-with-Windows entry kept by uninstall /UPDATE' (RunEntry)
 Check 'notification + tray records kept by uninstall /UPDATE' ((Test-Path $notifKey) -and (Test-Path "$trayRoot\777777771"))
 $code = Install
 Check 'reinstall after that works' ($code -eq 0 -and (Test-Path $exe)) "exit code $code"
 $dir = InstallDir; $exe = Join-Path $dir "$exeName.exe"
 
 Section '6. "Keep my data" uninstall: program goes, the person''s data stays'
-$app = Start-Process -FilePath $exe -ArgumentList '--minimized' -PassThru
+$app = Launch $exe '--minimized'
 Start-Sleep 8
 RunUninstaller $dir '/S'
 Check 'program folder removed'  (-not (Test-Path $dir))
 Check 'no Brisk process left'   (@(Get-Process -Name $exeName -ErrorAction SilentlyContinue).Count -eq 0)
 Check 'Apps entry removed'      (-not (Test-Path $uninstKey))
 Check 'shortcuts removed'       ((-not (Test-Path $startMenu)) -and (-not (Test-Path $desktop)))
-Check 'data and sign-in kept because the person chose to keep them' (DataPresent)
+Check 'data and sign-in kept because the person chose to keep them' (DataPresent) (DataReport)
+Check 'start-with-Windows entry removed with the program (it would point at a deleted file)' (-not (RunEntry))
+Check 'tray-icon record removed with the program even when data is kept' (-not (Test-Path "$trayRoot\777777771"))
+CrashCheck 'during a keep-data uninstall'
 DecoysSurvive 'keep-data uninstall'
 
 Section '7. Reinstall finds the data, then a FULL uninstall (Settings > Apps > Uninstall)'
 $code = Install
 Check 'reinstall exits 0' ($code -eq 0) "exit code $code"
 $dir = InstallDir; $exe = Join-Path $dir "$exeName.exe"
-Check 'data still there after reinstall' (DataPresent)
-$app = Start-Process -FilePath $exe -ArgumentList '--minimized' -PassThru     # running, as it normally is
+Check 'data still there after reinstall' (DataPresent) (DataReport)
+$app = Launch $exe '--minimized'     # running, as it normally is
 Start-Sleep 10
 Check 'app is running before uninstall' (-not $app.HasExited)
 $quiet = [string](Get-ItemProperty $uninstKey).QuietUninstallString
@@ -231,11 +278,12 @@ Check 'saved Slack sign-in gone (user token)'  (-not (CredExists 'user.brisk'))
 Check 'saved Slack sign-in gone (app token)'   (-not (CredExists 'app.brisk'))
 Check 'start-with-Windows entry gone'          ($null -eq (Get-ItemProperty $runKey -Name 'Brisk' -ErrorAction SilentlyContinue))
 Check 'notification settings record gone'      (-not (Test-Path $notifKey))
-Check 'tray-icon record gone'                  (-not (Test-Path "$trayRoot\777777771"))
+Check 'tray-icon record gone (seeded)'         (-not (Test-Path "$trayRoot\777777771"))
 Check 'cached program name gone'               ($null -eq (Get-ItemProperty $muiKey -Name "$exe.FriendlyAppName" -ErrorAction SilentlyContinue))
 $pending = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -Name PendingFileRenameOperations -ErrorAction SilentlyContinue).PendingFileRenameOperations
 Check 'nothing left to be deleted at next restart' (-not ($pending -match 'brisk|com\.thedressoutlet'))
 DecoysSurvive 'full uninstall'
+CrashCheck 'during a full uninstall'
 
 Section '9. Sweep: no Brisk-named file or registry entry anywhere we can look'
 $regAfter  = @(RegHits)
