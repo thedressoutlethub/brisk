@@ -1,0 +1,38 @@
+# Brisk — a fast, lightweight Slack client for Windows
+
+## Goal
+Replace the official Slack desktop client on Windows with something that starts fast and uses far less RAM,
+for our workspaces (retail + wholesale stores).
+
+## Architecture
+- **Rust core** (`crates/core`): Web API client, Socket Mode events, SQLite cache. All state lives on disk;
+  RAM holds only the visible window. (Done: skeleton + tested cache.)
+- **Shell: Tauri 2** (WebView2 already ships with Windows 10/11) — ~10x lighter than Electron.
+- **UI: Svelte/Solid, no heavy frameworks**, virtualized message list, lazy-loaded images, one webview total
+  (not one renderer per workspace like Slack).
+- Windows integration: tray, native toasts, global quick-switcher (Ctrl+K), deep links, autostart.
+
+## Auth (important)
+Use an official **Slack app per workspace** with a user token (xoxp-) + app-level token (xapp-) for Socket Mode.
+Do NOT lift the desktop client's xoxc/xoxd cookies — it violates Slack's terms and can get workspaces flagged.
+Tokens go in Windows Credential Manager (not plain files).
+
+## Feature parity — honest scope
+| Tier | Features | API support |
+|---|---|---|
+| 1 (MVP) | Multi-workspace, channels/DMs/groups, send/receive realtime, threads, reactions, unread/mentions, search, file upload/download, notifications | Full |
+| 2 | Edit/delete, mrkdwn + blocks rendering, emoji picker, presence/typing, drafts, reminders, saved items, user profiles, custom emoji | Full/mostly |
+| 3 | Canvases, lists, workflows | Partial APIs |
+| Not feasible | Huddles/calls, Clips, Slack Connect invites UI, some AI features — no public API; use "Open in Slack" fallback |
+
+## Milestones
+1. [x] Core: API client, Socket Mode loop, SQLite cache
+2. [ ] Slack app manifest + OAuth/token setup flow, credential storage
+3. [ ] Tauri shell + sidebar/channel list/message view (virtualized)
+4. [ ] Composer (send, threads, reactions, uploads), notifications, tray
+5. [ ] Search, quick switcher, multi-workspace
+6. [ ] Windows installer (MSI via GitHub Actions), auto-update, memory/startup benchmarks vs Slack
+
+## Targets
+Cold start < 1s · idle RAM < 150 MB with 3 workspaces (Slack typically 500MB–1GB+) · 
+smooth scroll of 10k-message channel.
