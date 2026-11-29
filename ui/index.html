@@ -7,16 +7,74 @@
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
-<section id="setup" hidden>
-  <form id="setup-form">
-    <h1>Connect to Slack</h1>
-    <p>Create the Brisk app from <code>slack/manifest.yaml</code>, then paste its two tokens.
-       They are stored in Windows Credential Manager.</p>
-    <label>User OAuth token <input id="tok-user" placeholder="xoxp-…" autocomplete="off" spellcheck="false"></label>
-    <label>App-level token <input id="tok-app" placeholder="xapp-…" autocomplete="off" spellcheck="false"></label>
-    <button type="submit">Connect</button>
-    <p id="setup-error" class="error"></p>
-  </form>
+<section id="onboard" hidden>
+  <div class="ob-card">
+    <ol class="ob-steps" aria-label="Setup progress">
+      <li data-dot="0">Welcome</li><li data-dot="1">Create app</li><li data-dot="2">Connect</li><li data-dot="3">Done</li>
+    </ol>
+
+    <div class="ob-step" data-step="0">
+      <img class="ob-logo" src="logo.svg" alt="">
+      <h1>Welcome to Brisk</h1>
+      <p class="ob-lead">A fast, light Slack client for Windows. Let's connect it to your workspace. It takes about two minutes, and you only do it once.</p>
+      <ul class="ob-features">
+        <li><span>⚡</span><div><b>Opens in a second</b><small>No heavy start-up, no waiting around.</small></div></li>
+        <li><span>🪶</span><div><b>Easy on your PC</b><small>A fraction of the memory the standard client uses.</small></div></li>
+        <li><span>🔒</span><div><b>Private, and removes cleanly</b><small>Your sign-in lives in Windows Credential Manager. Uninstalling removes everything Brisk stored.</small></div></li>
+      </ul>
+      <div class="ob-actions"><button class="primary" data-go="1" id="ob-start">Get started</button></div>
+      <div class="ob-actions"><button class="link" data-go="2">I already have my tokens</button></div>
+    </div>
+
+    <div class="ob-step" data-step="1" hidden>
+      <h2>Create your Brisk app in Slack</h2>
+      <p class="ob-lead">Slack lets other clients in through a small private app. We've prepared it for you. Brisk can only see what you can already see.</p>
+      <ol class="ob-list">
+        <li>Click <b>Create the app in Slack</b>. Your browser opens Slack with everything filled in.</li>
+        <li>Choose your workspace, then click <b>Next</b> and <b>Create</b>.</li>
+      </ol>
+      <div class="ob-actions"><button class="primary" id="ob-open-slack" type="button">Create the app in Slack ↗</button><button id="ob-copy" type="button">Copy app manifest</button></div>
+      <p class="hint">If Slack asks you to paste something instead, choose <b>From a manifest</b>, pick <b>YAML</b>, and paste what you copied.</p>
+      <div class="ob-nav"><button class="link" data-go="0" type="button">← Back</button><button class="primary" data-go="2" type="button">I've created it →</button></div>
+    </div>
+
+    <div class="ob-step" data-step="2" hidden>
+      <h2>Connect Brisk to your workspace</h2>
+      <p id="ob-banner" class="ob-banner" hidden></p>
+      <form id="ob-form" autocomplete="off">
+        <div class="ob-token" id="ob-app-card">
+          <div class="ob-token-head"><span class="num">1</span><b>App-level token</b><span class="okmark" hidden>✓</span></div>
+          <p>In your new app open <b>Basic Information</b>, scroll to <b>App-Level Tokens</b> and click <b>Generate Token and Scopes</b>. Name it <code>brisk</code>, add the scope <code>connections:write</code>, click <b>Generate</b>, and copy the token.</p>
+          <div class="ob-input"><input id="tok-app" type="password" placeholder="xapp-…" spellcheck="false"><button type="button" class="eye" data-eye="tok-app" title="Show or hide">👁</button></div>
+          <p class="ob-hint" hidden></p>
+        </div>
+        <div class="ob-token" id="ob-user-card">
+          <div class="ob-token-head"><span class="num">2</span><b>User token</b><span class="okmark" hidden>✓</span></div>
+          <p>Then open <b>Install App</b> in the left menu, click <b>Install to Workspace</b> and <b>Allow</b>. Copy the <b>User OAuth Token</b>.</p>
+          <div class="ob-input"><input id="tok-user" type="password" placeholder="xoxp-…" spellcheck="false"><button type="button" class="eye" data-eye="tok-user" title="Show or hide">👁</button></div>
+          <p class="ob-hint" hidden></p>
+        </div>
+        <p id="ob-error" class="error" role="alert"></p>
+        <div class="ob-nav"><button type="button" class="link" data-go="1">← Back</button><button class="primary" id="ob-connect" type="submit" disabled>Connect</button></div>
+      </form>
+      <div class="ob-actions"><button class="link" id="ob-retry" type="button" hidden>Try the saved tokens again</button></div>
+    </div>
+
+    <div class="ob-step" data-step="3" hidden>
+      <div class="ob-check">✓</div>
+      <h2>You're connected</h2>
+      <p class="ob-lead" id="ob-done-line"></p>
+      <label class="check"><input type="checkbox" id="ob-autostart" checked> Start Brisk when I sign in to Windows (it waits quietly in the tray)</label>
+      <label class="check"><input type="checkbox" id="ob-notify" checked> Show desktop notifications for DMs and @mentions</label>
+      <div class="ob-tips">
+        <div><span><kbd>Ctrl</kbd> <kbd>K</kbd></span><span>Jump to any conversation</span></div>
+        <div><span><kbd>Ctrl</kbd> <kbd>G</kbd></span><span>Search messages</span></div>
+        <div><span>🌙</span><span>Pause notifications (sidebar)</span></div>
+        <div><span>⚙</span><span>Keyword alerts and settings (sidebar)</span></div>
+      </div>
+      <div class="ob-actions"><button class="primary" id="ob-finish" type="button">Open Brisk</button></div>
+    </div>
+  </div>
 </section>
 
 <section id="main" hidden>
@@ -63,6 +121,11 @@
   <form method="dialog" id="settings-form">
     <header><h2>Settings</h2><button class="ico" value="close" title="Close">✕</button></header>
 
+    <h3>General</h3>
+    <label class="check"><input type="checkbox" id="set-autostart"> Start Brisk when I sign in to Windows</label>
+    <div class="row"><button type="button" id="set-signout">Sign out and forget my tokens</button></div>
+    <p class="hint">Brisk <span id="about-version"></span>. To remove it, use Windows Settings → Apps → Brisk. That also removes your settings, cached messages and saved sign-in.</p>
+
     <h3>Keyword alerts</h3>
     <p class="hint">Get notified when a message contains one of these words or phrases, in any conversation you haven't muted.
       Whole words only, not case-sensitive (e.g. “refund”, “net 30”, “order #”). Up to 50.</p>
@@ -85,6 +148,7 @@
 <div id="picker" hidden><input id="picker-q" placeholder="Search emoji" autocomplete="off"><div id="picker-grid"></div></div>
 <div id="ctx" hidden></div>
 <div id="toast" hidden></div>
+<script src="manifest.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

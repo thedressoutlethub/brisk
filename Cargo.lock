@@ -310,7 +310,7 @@ dependencies = [
 
 [[package]]
 name = "brisk-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "brisk-core",
  "chrono",
@@ -321,8 +321,10 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-notification",
  "tauri-plugin-opener",
+ "tauri-plugin-single-instance",
  "tauri-winrt-notification",
  "tokio",
+ "winreg",
 ]
 
 [[package]]
@@ -4000,6 +4002,22 @@ dependencies = [
  "thiserror 2.0.21",
  "url",
  "windows",
+ "zbus 5.19.0",
+]
+
+[[package]]
+name = "tauri-plugin-single-instance"
+version = "2.5.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "726b6da0dd5bd1344f84f4108a622c07d01923baacb5c803a605189672c5352f"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tauri",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "windows-sys 0.61.2",
  "zbus 5.19.0",
 ]
 

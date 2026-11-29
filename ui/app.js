@@ -769,7 +769,7 @@ function drawSettings() {
   });
 }
 
-function openSettings() { drawSettings(); $("settings").showModal(); }
+function openSettings() { drawSettings(); drawGeneral(); $("settings").showModal(); }
 $("open-settings").onclick = openSettings;
 $("kw-add").onclick = addKeywords;
 $("kw-input").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); addKeywords(); } });
@@ -823,12 +823,139 @@ function toast(msg, ms = 3500) {
   if (ms) toastTimer = setTimeout(() => (t.hidden = true), ms);
 }
 
-// ---------- startup ----------
-function showSetup(msg) { $("main").hidden = true; $("setup").hidden = false; $("setup-error").textContent = msg || ""; }
+// ---------- first-run onboarding ----------
+const OB = { step: 0 };
+const TOKEN_KINDS = { app: { prefix: "xapp-", label: "app-level token" }, user: { prefix: "xoxp-", label: "user token" } };
 
-async function start() {
-  try { S.me = await invoke("connect"); } catch (e) { return showSetup(String(e)); }
-  $("setup").hidden = true; $("main").hidden = false;
+function obShow(step) {
+  OB.step = step;
+  document.querySelectorAll(".ob-step").forEach((el) => (el.hidden = Number(el.dataset.step) !== step));
+  document.querySelectorAll(".ob-steps li").forEach((li) => {
+    const i = Number(li.dataset.dot);
+    li.className = i === step ? "now" : i < step ? "past" : "";
+  });
+  if (step === 2) $("tok-app").focus();
+}
+
+function showOnboarding(step = 0, banner = "", canRetry = false) {
+  $("main").hidden = true;
+  $("onboard").hidden = false;
+  $("ob-banner").hidden = !banner;
+  $("ob-banner").textContent = banner;
+  $("ob-retry").hidden = !canRetry;
+  obShow(step);
+}
+
+// Turns Rust/Slack error strings into something a person can act on.
+function friendlyError(e) {
+  const m = String(e), code = (m.match(/slack api error: (\w+)/) || [])[1];
+  const which = m.startsWith("app token") ? "The app-level token" : m.startsWith("user token") ? "The user token" : "A token";
+  if (["invalid_auth", "not_authed", "token_revoked", "token_expired", "invalid_token", "account_inactive"].includes(code))
+    return `${which} wasn't accepted by Slack. Make sure you copied the whole token, with no spaces, from the right place.`;
+  if (code === "not_allowed_token_type")
+    return "One of those is the wrong kind of token. The first box takes the app-level token (xapp-…), the second the User OAuth Token (xoxp-…).";
+  if (code === "missing_scope")
+    return "Slack says a permission is missing. Check the app-level token has the connections:write scope, then reinstall the app to your workspace.";
+  if (/ratelimited|rate limited/i.test(m)) return "Slack asked Brisk to slow down. Wait a minute and try again.";
+  if (/^http:|error sending request|dns|timed out|connect/i.test(m)) return "Brisk couldn't reach Slack. Check your internet connection and try again.";
+  return m;
+}
+
+// Catches the usual copy/paste mix-ups before bothering Slack.
+function tokenProblem(kind, v) {
+  v = v.trim();
+  if (!v) return "";
+  const { prefix, label } = TOKEN_KINDS[kind];
+  if (v.startsWith(prefix)) return "";
+  if (v.startsWith("xoxb-")) return "That's a bot token (xoxb-). Use the " + (kind === "user" ? "User OAuth Token" : "app-level token") + " instead.";
+  if (v.startsWith("xapp-") || v.startsWith("xoxp-")) return `That looks like the ${v.startsWith("xapp-") ? "app-level" : "user"} token. Paste it in the other box.`;
+  return `The ${label} should start with ${prefix}`;
+}
+
+function obValidate() {
+  let ok = true;
+  for (const [kind, id, card] of [["app", "tok-app", "ob-app-card"], ["user", "tok-user", "ob-user-card"]]) {
+    const v = $(id).value.trim(), problem = tokenProblem(kind, v), good = v.startsWith(TOKEN_KINDS[kind].prefix);
+    const el = $(card);
+    el.classList.toggle("good", good);
+    el.classList.remove("bad");
+    el.querySelector(".okmark").hidden = !good;
+    const hint = el.querySelector(".ob-hint");
+    hint.hidden = !problem; hint.textContent = problem;
+    ok = ok && good;
+  }
+  $("ob-connect").disabled = !ok;
+  $("ob-error").textContent = "";
+}
+
+document.querySelectorAll("[data-go]").forEach((b) => (b.onclick = () => obShow(Number(b.dataset.go))));
+document.querySelectorAll("[data-eye]").forEach((b) => (b.onclick = () => { const i = $(b.dataset.eye); i.type = i.type === "password" ? "text" : "password"; }));
+$("tok-app").addEventListener("input", obValidate);
+$("tok-user").addEventListener("input", obValidate);
+
+// One click: Slack's "create app from manifest" page, pre-filled with Brisk's manifest.
+$("ob-open-slack").onclick = () => openExternal("https://api.slack.com/apps?new_app=1&manifest_yaml=" + encodeURIComponent(window.BRISK_MANIFEST));
+$("ob-copy").onclick = async () => {
+  try { await navigator.clipboard.writeText(window.BRISK_MANIFEST); toast("App manifest copied"); }
+  catch {
+    const t = document.createElement("textarea");           // older WebViews: fall back to a temporary textarea
+    t.value = window.BRISK_MANIFEST; document.body.append(t); t.select();
+    const ok = document.execCommand("copy"); t.remove();
+    toast(ok ? "App manifest copied" : "Couldn't copy. Use the Create button instead.");
+  }
+};
+
+$("ob-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const btn = $("ob-connect"), err = $("ob-error");
+  btn.disabled = true; btn.textContent = "Checking with Slack…"; err.textContent = "";
+  try {
+    await invoke("save_tokens", { user: $("tok-user").value, app: $("tok-app").value });
+    $("tok-user").value = $("tok-app").value = "";
+    obValidate();
+    await start({ fresh: true });
+  } catch (e2) {
+    err.textContent = friendlyError(e2);
+    const m = String(e2);
+    $(m.startsWith("app token") ? "ob-app-card" : m.startsWith("user token") ? "ob-user-card" : "ob-app-card").classList.add("bad");
+  } finally { btn.textContent = "Connect"; obValidate_keepError(); }
+});
+function obValidate_keepError() {   // re-enable the button without wiping the error message
+  const msg = $("ob-error").textContent, bad = [...document.querySelectorAll(".ob-token.bad")];
+  obValidate(); $("ob-error").textContent = msg; bad.forEach((el) => el.classList.add("bad"));
+}
+
+$("ob-retry").onclick = () => { $("ob-retry").hidden = true; start(); };
+
+$("ob-finish").onclick = async () => {
+  try { await invoke("set_autostart", { enabled: $("ob-autostart").checked }); }
+  catch (e) { toast("Couldn't set start with Windows: " + e, 6000); }
+  S.muted = !$("ob-notify").checked;
+  localStorage.setItem("muted", S.muted ? "1" : "0");
+  invoke("set_muted", { muted: S.muted });
+  drawMute();
+  $("onboard").hidden = true; $("main").hidden = false;
+};
+
+// ---------- settings: general ----------
+$("set-signout").onclick = async () => { await invoke("sign_out"); location.reload(); };
+$("set-autostart").onchange = async (e) => {
+  try { await invoke("set_autostart", { enabled: e.target.checked }); }
+  catch (err) { e.target.checked = !e.target.checked; toast("Couldn't change that: " + err, 6000); }
+};
+async function drawGeneral() {
+  $("set-autostart").checked = !!(await invoke("get_autostart").catch(() => false));
+  const v = await window.__TAURI__.app?.getVersion?.().catch(() => "");
+  $("about-version").textContent = v ? "v" + v : "";
+}
+
+// ---------- startup ----------
+async function start({ fresh = false } = {}) {
+  try { S.me = await invoke("connect"); }
+  catch (e) {
+    const saved = await invoke("has_tokens").catch(() => false);
+    return showOnboarding(2, saved ? "Brisk couldn't connect: " + friendlyError(e) : "", saved);
+  }
   $("team").textContent = S.me.team;
   drawMute();
   invoke("set_muted", { muted: S.muted });
@@ -840,16 +967,10 @@ async function start() {
   S.chans = await invoke("conversations");
   drawChannels();
   syncUnread(true);
+  if (fresh) {                                    // first connection: show the "you're connected" step, then the app
+    $("ob-done-line").textContent = `Connected to ${S.me.team} as ${S.me.user}.`;
+    obShow(3);
+  } else { $("onboard").hidden = true; $("main").hidden = false; }
 }
 
-$("setup-form").addEventListener("submit", async (e) => {
-  e.preventDefault();
-  $("setup-error").textContent = "Checking…";
-  try {
-    await invoke("save_tokens", { user: $("tok-user").value, app: $("tok-app").value });
-    $("tok-user").value = $("tok-app").value = "";
-    start();
-  } catch (err) { $("setup-error").textContent = String(err); }
-});
-
-invoke("has_tokens").then((ok) => (ok ? start() : showSetup()));
+invoke("has_tokens").then((ok) => (ok ? start() : showOnboarding(0)));

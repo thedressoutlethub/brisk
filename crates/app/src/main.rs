@@ -26,6 +26,8 @@ use tauri::{
 };
 use tauri_plugin_notification::NotificationExt;
 
+mod autostart;
+
 const SERVICE: &str = "brisk";
 const MAX_UPLOAD: usize = 100 * 1024 * 1024;
 const TRAY_ICON: &[u8] = include_bytes!("../icons/tray.png");
@@ -67,6 +69,8 @@ struct AppState {
     /// what the tray shows
     unread: AtomicU32,
     dnd_active: AtomicBool,
+    /// false if the tray icon couldn't be created (no taskbar yet, Explorer restarting, ...)
+    tray_ok: AtomicBool,
 }
 
 fn err<E: std::fmt::Display>(e: E) -> String {
@@ -75,6 +79,28 @@ fn err<E: std::fmt::Display>(e: E) -> String {
 
 fn secret(name: &str) -> Result<keyring::Entry, String> {
     keyring::Entry::new(SERVICE, name).map_err(err)
+}
+
+#[tauri::command]
+fn get_autostart() -> bool {
+    autostart::is_enabled()
+}
+
+#[tauri::command]
+fn set_autostart(enabled: bool) -> Result<(), String> {
+    autostart::set(enabled)
+}
+
+/// Removes everything Brisk keeps outside its own folders: the saved Slack sign-in (Windows Credential
+/// Manager) and the start-with-Windows entry. The uninstaller runs `brisk-app.exe --cleanup` for this;
+/// its folders (settings, cached messages, browser profile) are removed by the uninstaller itself.
+fn cleanup() {
+    for name in ["user", "app"] {
+        if let Ok(entry) = keyring::Entry::new(SERVICE, name) {
+            let _ = entry.delete_credential(); // "no entry" is fine
+        }
+    }
+    let _ = autostart::set(false);
 }
 
 #[tauri::command]
@@ -89,7 +115,9 @@ async fn save_tokens(user: String, app: String) -> Result<(), String> {
     if !user.starts_with("xoxp-") || !app.starts_with("xapp-") {
         return Err("Expected a user token (xoxp-…) and an app token (xapp-…)".into());
     }
-    Client::new(user.clone()).auth_test().await.map_err(err)?;
+    // check both tokens with Slack now, and say which one is wrong (the UI points at that field)
+    Client::new(user.clone()).auth_test().await.map_err(|e| format!("user token: {e}"))?;
+    Client::new(app.clone()).socket_url().await.map_err(|e| format!("app token: {e}"))?;
     secret("user")?.set_password(&user).map_err(err)?;
     secret("app")?.set_password(&app).map_err(err)?;
     Ok(())
@@ -1034,16 +1062,31 @@ async fn download_file(app: AppHandle, state: State<'_, AppState>, url: String, 
     Ok(path.display().to_string())
 }
 
+/// `--cleanup` (used by the uninstaller) does its job and exits without opening a window;
+/// `--minimized` (used by start-with-Windows) keeps the window hidden in the tray.
+fn has_flag(args: &[String], flag: &str) -> bool {
+    args.iter().skip(1).any(|a| a == flag)
+}
+
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if has_flag(&args, "--cleanup") {
+        cleanup();
+        return;
+    }
+    let minimized = has_flag(&args, "--minimized");
+
     tauri::Builder::default()
+        // must be first: a second launch (shortcut, autostart + manual start) just shows the running one
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)))
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .manage(AppState::default())
-        .setup(|app| {
+        .setup(move |app| {
             let show = MenuItem::with_id(app, "show", "Show Brisk", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit Brisk", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show, &quit])?;
-            TrayIconBuilder::with_id("tray")
+            let tray = TrayIconBuilder::with_id("tray")
                 .icon(Image::from_bytes(TRAY_ICON)?)
                 .tooltip("Brisk")
                 .menu(&menu)
@@ -1058,18 +1101,28 @@ fn main() {
                         show_main(tray.app_handle());
                     }
                 })
-                .build(app)?;
+                .build(app);
+            // Without a tray icon there'd be no way back to a hidden window, so degrade: behave like
+            // a normal app (X quits, window always shown) instead of failing to start.
+            let tray_ok = tray.is_ok();
+            app.state::<AppState>().tray_ok.store(tray_ok, Relaxed);
+            // the window is created hidden so a start-with-Windows launch never flashes it
+            if !minimized || !tray_ok {
+                show_main(app.handle());
+            }
             Ok(())
         })
         // Closing the window keeps Brisk running in the tray so notifications keep working.
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                let _ = window.hide();
+                if window.app_handle().state::<AppState>().tray_ok.load(Relaxed) {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
             }
         })
         .invoke_handler(tauri::generate_handler![
-            has_tokens, save_tokens, sign_out, connect, set_muted, set_current, conversations, history,
+            get_autostart, set_autostart, has_tokens, save_tokens, sign_out, connect, set_muted, set_current, conversations, history,
             replies, send, react, search, history_around, edit_history, get_settings, save_settings, mute_modes, set_channel_mute, unread_threads, mark_thread_read, set_viewing_thread, edit_message, delete_message, mark_read, refresh_unread, set_unread,
             user_names, emoji_list, upload, fetch_file, download_file
         ])
@@ -1107,6 +1160,15 @@ mod tests {
         assert_eq!(hit_label(&hit("D2", "U404", true, false), &chans, &users), ("Direct message".into(), true));
         assert_eq!(hit_label(&hit("G1", "mpdm-a--b-1", false, true), &chans, &users), ("a, b".into(), true));
         assert_eq!(hit_label(&hit("C7", "public-unjoined", false, false), &chans, &users), ("public-unjoined".into(), false));
+    }
+
+    #[test]
+    fn command_line_flags() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(has_flag(&a(&["brisk-app.exe", "--cleanup"]), "--cleanup"));
+        assert!(has_flag(&a(&["brisk-app.exe", "--minimized"]), "--minimized"));
+        assert!(!has_flag(&a(&["brisk-app.exe"]), "--minimized"));
+        assert!(!has_flag(&a(&["--cleanup"]), "--cleanup"), "argv[0] is the program, never a flag");
     }
 
     #[test]
