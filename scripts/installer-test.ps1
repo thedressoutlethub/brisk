@@ -40,6 +40,12 @@ function Section([string]$t) { Write-Host ""; Write-Host "=== $t ===" }
 # New-Item -Force on an existing registry key WIPES its values; only create keys that are missing.
 function EnsureKey([string]$path) { if (-not (Test-Path $path)) { New-Item -Path $path -Force | Out-Null } }
 
+# Sets a registry value, creating the key if it doesn't exist (a fresh profile may have no Run key at all).
+function SetReg([string]$key, [string]$name, $value, [string]$type = 'String') {
+  EnsureKey $key
+  New-ItemProperty -Path $key -Name $name -Value $value -PropertyType $type -Force | Out-Null
+}
+
 $script:launches = @()
 $script:testStart = Get-Date
 $diagDir = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [IO.Path]::GetTempPath() }   # outside the profile, so the sweep ignores it
@@ -94,24 +100,24 @@ function Seed([string]$exe) {
   '{}' | Set-Content (Join-Path $roaming 'T1.settings.json')
   cmdkey /generic:user.brisk /user:user /pass:xoxp-test | Out-Null
   cmdkey /generic:app.brisk /user:app /pass:xapp-test | Out-Null
-  New-ItemProperty -Path $runKey -Name 'Brisk' -Value "`"$exe`" --minimized" -Force | Out-Null
+  SetReg $runKey 'Brisk' "`"$exe`" --minimized"
   EnsureKey $notifKey
-  New-ItemProperty -Path $notifKey -Name 'ShowInActionCenter' -Value 1 -PropertyType DWord -Force | Out-Null
+  SetReg $notifKey 'ShowInActionCenter' 1 'DWord'
   EnsureKey "$trayRoot\777777771"
-  New-ItemProperty -Path "$trayRoot\777777771" -Name 'ExecutablePath' -Value $exe -Force | Out-Null
+  SetReg "$trayRoot\777777771" 'ExecutablePath' $exe
   EnsureKey $muiKey
-  New-ItemProperty -Path $muiKey -Name "$exe.FriendlyAppName" -Value 'Brisk' -Force | Out-Null
+  SetReg $muiKey "$exe.FriendlyAppName" 'Brisk'
 }
 
 function SeedDecoys() {
   New-Item -ItemType Directory -Force $decoyDir | Out-Null
   'keep me' | Set-Content (Join-Path $decoyDir 'data.txt')
   cmdkey /generic:other.app /user:u /pass:p | Out-Null
-  New-ItemProperty -Path $runKey -Name 'OtherApp' -Value 'C:\Other\other.exe' -Force | Out-Null
+  SetReg $runKey 'OtherApp' 'C:\Other\other.exe'
   EnsureKey $decoyTray
-  New-ItemProperty -Path $decoyTray -Name 'ExecutablePath' -Value 'C:\Other\other.exe' -Force | Out-Null
+  SetReg $decoyTray 'ExecutablePath' 'C:\Other\other.exe'
   EnsureKey $muiKey
-  New-ItemProperty -Path $muiKey -Name $decoyMuiName -Value 'Other' -Force | Out-Null
+  SetReg $muiKey $decoyMuiName 'Other'
 }
 
 function DecoysSurvive([string]$when) {

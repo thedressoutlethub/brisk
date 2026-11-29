@@ -6,6 +6,11 @@ on:
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
+    inputs:
+      installer_run_id:
+        description: "Skip the build and test the installer built by this earlier run (for iterating on scripts/installer-test.ps1 only)"
+        required: false
+        default: ""
 
 permissions:
   contents: write   # lets the release job attach the installer to a draft release
@@ -17,6 +22,7 @@ env:
 
 jobs:
   test-core:
+    if: ${{ inputs.installer_run_id == '' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -31,6 +37,7 @@ jobs:
 
   windows:
     needs: test-core
+    if: ${{ inputs.installer_run_id == '' }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -66,6 +73,8 @@ jobs:
   # data, "keep my data" keeps it, and a full uninstall leaves nothing of Brisk behind.
   installer-test:
     needs: windows
+    # also runs when the build was skipped on purpose (installer_run_id given)
+    if: ${{ !cancelled() && (needs.windows.result == 'success' || inputs.installer_run_id != '') }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -73,6 +82,8 @@ jobs:
         with:
           name: brisk-windows
           path: installer
+          run-id: ${{ inputs.installer_run_id || github.run_id }}
+          github-token: ${{ github.token }}
       - name: Install, run, update and uninstall
         shell: pwsh
         run: |
