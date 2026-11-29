@@ -37,7 +37,8 @@ Tokens go in Windows Credential Manager (not plain files).
    [x] Message search (Slack search.messages + jump-to-result), edit history (local), links open in browser
    [ ] Sync mute/thread-read/DND with Slack (no public API), true list-virtualization, offline/local search, huddle/canvas deep links
 5. [ ] Search, quick switcher, multi-workspace
-6. [ ] Windows installer (MSI via GitHub Actions), auto-update, memory/startup benchmarks vs Slack
+6. [x] Windows installer (NSIS, per-user, branded) with first-run onboarding and a verified-clean uninstall (CI proves it on real Windows)
+   [ ] Code signing (removes the SmartScreen warning), auto-update, memory/startup benchmarks vs Slack
 
 ## Targets
 Cold start < 1s · idle RAM < 150 MB with 3 workspaces (Slack typically 500MB–1GB+) · 
