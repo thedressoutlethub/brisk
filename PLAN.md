@@ -51,5 +51,6 @@ smooth scroll of 10k-message channel.
 - [x] Resizable sidebar/thread panels, native zoom, remembered window size and position
 - [x] Notification diagnostics: live-connection indicator + banner, test button, decision log, "every message" mode
 - [x] @mention / #channel autocomplete, correct Slack escaping of `& < >`
-- [ ] Link previews / attachments / blocks (bot messages), message-level "copy link", presence dots
+- [x] Rich bot messages (Block Kit, attachments) and link previews, with click-to-load for unknown image hosts; links we send now unfurl
+- [ ] Message-level "copy link", presence dots, interactive buttons (needs Slack app interactivity)
 - [ ] Auto-update, code signing, committed UI regression tests

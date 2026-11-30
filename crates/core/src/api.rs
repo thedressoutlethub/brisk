@@ -187,7 +187,7 @@ impl Client {
     }
 
     pub async fn post(&self, channel: &str, text: &str, thread_ts: Option<&str>) -> Result<Value> {
-        let mut b = json!({"channel":channel,"text":text});
+        let mut b = json!({"channel":channel,"text":text,"unfurl_links":true,"unfurl_media":true});
         if let Some(t) = thread_ts {
             b["thread_ts"] = t.into();
         }

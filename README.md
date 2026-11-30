@@ -33,6 +33,11 @@ Brisk needs Windows 10 or 11 (the WebView2 runtime comes with them; the installe
 
 Closing the window keeps Brisk running in the tray so notifications still arrive. Quit it from the tray icon.
 
+Bot and app messages show as Slack shows them: headings, fields, images, buttons, coloured attachments, and link
+previews. Link buttons open in your browser; buttons that call back into a bot only work inside Slack. Brisk loads images
+from Slack's own hosts automatically; an image from any other site waits for a click (or "always allow this site"), so a
+message can't make your PC contact a stranger's server on its own.
+
 Unread conversations are bold with a count (red for direct messages and @mentions). Slack doesn't share your sidebar
 sections or mute settings with other apps, so Brisk keeps its own layout (sections, pins, hidden channels, sort order)
 on this computer; **Organize** can group channels by name prefix or bring in the conversations you starred in Slack.

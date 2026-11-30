@@ -152,9 +152,13 @@ function msgEl(m, v, cont) {
   }
   const body = document.createElement("div");
   body.className = "body";
-  body.innerHTML = `${render(m.text || "")}${m.edited ? ' <span class="edited" title="View edit history">(edited)</span>' : ""}`;
+  const rich = renderRich(m);                    // Block Kit / attachments / link previews (rich.js)
+  if (rich?.blocks) body.append(rich.blocks);     // blocks replace the text, as they do in Slack
+  else body.innerHTML = render(m.text || "");
+  if (m.edited) body.insertAdjacentHTML("beforeend", ' <span class="edited" title="View edit history">(edited)</span>');
   body.querySelector(".edited")?.addEventListener("click", () => showHistory(v.channel, m));
   col.append(body);
+  if (rich?.attachments) col.append(rich.attachments);
   for (const f of m.files || []) col.append(fileEl(f));
   if (m.reactions?.length) col.append(reactionsEl(m, v));
   if (!v.thread && m.reply_count) {
