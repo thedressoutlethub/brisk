@@ -64,6 +64,19 @@ pub struct Message {
     /// Present once a message has been edited: {user, ts}.
     #[serde(default)]
     pub edited: Option<serde_json::Value>,
+    /// Bots and apps carry their picture here (`icons.image_48`) instead of a user profile.
+    #[serde(default)]
+    pub bot_profile: Option<serde_json::Value>,
+    #[serde(default)]
+    pub icons: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Profile {
+    #[serde(default)]
+    pub image_48: Option<String>,
+    #[serde(default)]
+    pub display_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,6 +88,8 @@ pub struct User {
     pub real_name: Option<String>,
     #[serde(default)]
     pub deleted: bool,
+    #[serde(default)]
+    pub profile: Option<Profile>,
 }
 
 /// Adds or removes `user`'s reaction `name`, idempotently (events can echo our own optimistic updates).

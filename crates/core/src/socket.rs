@@ -16,6 +16,10 @@ pub async fn run(url: &str, tx: UnboundedSender<Value>) -> Result<()> {
                     ws.send(Ws::Text(json!({"envelope_id":id}).to_string())).await?;
                 }
                 match v["type"].as_str() {
+                    // Slack sends "hello" once the connection is established; surface it so the UI can show "live"
+                    Some("hello") => {
+                        let _ = tx.send(json!({"type": "brisk_hello"}));
+                    }
                     Some("disconnect") => return Ok(()),
                     Some("events_api") => {
                         if tx.send(v["payload"]["event"].clone()).is_err() {

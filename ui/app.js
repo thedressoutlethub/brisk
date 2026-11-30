@@ -11,7 +11,7 @@ const S = {
   thread: null,                    // { channel, ts, msgs: Map }
   settings: { keywords: [], dnd: { enabled: false, start: "22:00", end: "08:00", days: [0, 1, 2, 3, 4, 5, 6], allow_dms: false, snooze_until: null } },
   dnd: { active: false, snooze_until: null },
-  mute: {}, threads: [], unread: new Set(), marked: {}, lastUnreadCount: -1, lastScan: 0,
+  mute: {}, threads: [], unread: new Set(), counts: new Map(), mentions: new Map(), avatars: {}, active: {}, rt: { state: "connecting" }, pill: 0, marked: {}, lastUnreadCount: -1, lastScan: 0,
   muted: localStorage.getItem("muted") === "1",
 };
 
@@ -53,52 +53,135 @@ const mainView = () => S.current && { box: $("messages"), map: S.msgs, channel: 
 const threadView = () => S.thread && { box: $("thread-msgs"), map: S.thread.msgs, channel: S.thread.channel, thread: true };
 const views = () => [mainView(), threadView()].filter(Boolean);
 
+const dayKey = (ts) => { const d = new Date(parseFloat(ts) * 1000); return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`; };
+function dayLabel(ts) {
+  const d = new Date(parseFloat(ts) * 1000), now = new Date(), yest = new Date(now - 864e5);
+  if (dayKey(ts) === dayKey(now / 1000)) return "Today";
+  if (dayKey(ts) === dayKey(yest / 1000)) return "Yesterday";
+  return d.toLocaleDateString([], { weekday: "long", month: "long", day: "numeric", year: d.getFullYear() === now.getFullYear() ? undefined : "numeric" });
+}
+const authorOf = (m) => m.user || m.bot_id || m.username || "";
+// a message continues the previous one (no repeated name/avatar) if the same author wrote it within 5 minutes, same day
+const continues = (m, prev) => !!prev && !!authorOf(m) && authorOf(m) === authorOf(prev) && dayKey(m.ts) === dayKey(prev.ts) && parseFloat(m.ts) - parseFloat(prev.ts) < 300;
+function dayEl(ts) { const d = document.createElement("div"); d.className = "dayline"; d.dataset.day = dayKey(ts); d.textContent = dayLabel(ts); return d; }
+
+// Oldest-first messages -> DOM nodes with day dividers and grouped (continued) messages.
+function buildNodes(v, list, prev) {
+  const frag = document.createDocumentFragment();
+  for (const m of list) {
+    if (!prev || dayKey(m.ts) !== dayKey(prev.ts)) frag.append(dayEl(m.ts));
+    frag.append(msgEl(m, v, continues(m, prev) ? prev : null));
+    prev = m;
+  }
+  return frag;
+}
+const prevMsgOf = (v, el) => { const p = el.previousElementSibling; return p && p.classList.contains("msg") ? v.map.get(p.dataset.ts) || null : null; };
+function lastMsgOf(v) { let e = v.box.lastElementChild; while (e && !e.classList.contains("msg")) e = e.previousElementSibling; return e ? v.map.get(e.dataset.ts) || null : null; }
+
 function paint(v, ts) {
-  const el = v.box.querySelector(`[data-ts="${ts}"]`);
+  const el = v.box.querySelector(`.msg[data-ts="${ts}"]`);
   if (!el) return;
   const m = v.map.get(ts);
-  m ? el.replaceWith(msgEl(m, v)) : el.remove();
+  if (m) { const prev = prevMsgOf(v, el); el.replaceWith(msgEl(m, v, continues(m, prev) ? prev : null)); return; }
+  // removed: tidy a now-empty day divider, and let the next message take over the header if it was grouped
+  const prevEl = el.previousElementSibling, nextEl = el.nextElementSibling;
+  el.remove();
+  if (prevEl?.classList.contains("dayline") && (!nextEl || nextEl.classList.contains("dayline"))) prevEl.remove();
+  if (nextEl?.classList.contains("msg") && v.map.has(nextEl.dataset.ts)) paint(v, nextEl.dataset.ts);
 }
 
 function appendMsg(v, m) {
   if (v.map.has(m.ts)) return;
+  const prev = lastMsgOf(v);
   v.map.set(m.ts, m);
   const atBottom = v.box.scrollHeight - v.box.scrollTop - v.box.clientHeight < 80;
-  v.box.append(msgEl(m, v));
+  v.box.append(buildNodes(v, [m], prev));
   if (atBottom) v.box.scrollTop = v.box.scrollHeight;
+  else if (!v.thread && m.user !== S.me?.user_id) showPill();
+}
+
+// Older page goes on top; fix the seam (day divider and grouping) between it and what's already there.
+function prependMsgs(v, list) {
+  if (!list.length) return;
+  const box = v.box, last = list[list.length - 1], frag = buildNodes(v, list, null);
+  let first = box.firstElementChild;
+  if (first?.classList.contains("dayline") && first.dataset.day === dayKey(last.ts)) { first.remove(); first = box.firstElementChild; }
+  box.prepend(frag);
+  if (first?.classList.contains("msg")) { const m = v.map.get(first.dataset.ts); if (m) first.replaceWith(msgEl(m, v, continues(m, last) ? last : null)); }
 }
 
 const btn = (label, title, fn) => { const b = document.createElement("button"); b.type = "button"; b.textContent = label; b.title = title; b.onclick = fn; return b; };
+const ibtn = (icon, title, fn) => { const b = document.createElement("button"); b.type = "button"; b.innerHTML = ico(icon, 15); b.title = title; b.onclick = fn; return b; };
 
-function msgEl(m, v) {
+const hueOf = (str) => { let h = 0; for (const ch of String(str)) h = (h * 31 + ch.charCodeAt(0)) % 360; return h; };
+const authorName = (m) => S.names[m.user] || m.username || m.bot_profile?.name || m.user || "app";
+const timeOf = (ts) => new Date(parseFloat(ts) * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+
+// Profile picture with a coloured-initial fallback underneath (shows while loading, and if there is no/failed image).
+function avatarEl(m) {
   const d = document.createElement("div");
-  d.className = "msg";
+  d.className = "av";
+  const name = authorName(m);
+  d.style.setProperty("--h", hueOf(authorOf(m) || name));
+  d.textContent = (name.trim()[0] || "?").toUpperCase();
+  const url = S.avatars[m.user] || m.bot_profile?.icons?.image_48 || m.icons?.image_48 || "";
+  if (url.startsWith("https://")) {
+    const i = new Image();
+    i.alt = ""; i.loading = "lazy"; i.decoding = "async"; i.src = url;
+    i.onerror = () => i.remove();
+    d.append(i);
+  }
+  return d;
+}
+
+function msgEl(m, v, cont) {
+  const d = document.createElement("div");
+  d.className = "msg" + (cont ? " cont" : "");
   d.dataset.ts = m.ts;
-  const t = new Date(parseFloat(m.ts) * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
-  const who = esc(S.names[m.user] || m.username || m.user || "app");
-  d.innerHTML = `<span class="who">${who}</span><span class="ts">${t}</span><div class="body">${render(m.text || "")}${m.edited ? ' <span class="edited" title="View edit history">(edited)</span>' : ""}</div>`;
-  d.querySelector(".edited")?.addEventListener("click", () => showHistory(v.channel, m));
-  for (const f of m.files || []) d.append(fileEl(f));
-  if (m.reactions?.length) d.append(reactionsEl(m, v));
+  const col = document.createElement("div");
+  col.className = "mc";
+  if (cont) {
+    const a = document.createElement("div");
+    a.className = "av"; a.innerHTML = `<div class="hts">${timeOf(m.ts)}</div>`;
+    d.append(a);
+  } else {
+    d.append(avatarEl(m));
+    const h = document.createElement("div");
+    h.className = "mh"; h.innerHTML = `<span class="who">${esc(authorName(m))}</span><span class="ts">${timeOf(m.ts)}</span>`;
+    col.append(h);
+  }
+  const body = document.createElement("div");
+  body.className = "body";
+  body.innerHTML = `${render(m.text || "")}${m.edited ? ' <span class="edited" title="View edit history">(edited)</span>' : ""}`;
+  body.querySelector(".edited")?.addEventListener("click", () => showHistory(v.channel, m));
+  col.append(body);
+  for (const f of m.files || []) col.append(fileEl(f));
+  if (m.reactions?.length) col.append(reactionsEl(m, v));
   if (!v.thread && m.reply_count) {
     const a = document.createElement("a");
     const fresh = threadUnread(v.channel, m.thread_ts || m.ts);
     a.className = "replies" + (fresh ? " unread" : "");
     a.textContent = `${m.reply_count} ${m.reply_count === 1 ? "reply" : "replies"}${fresh ? " · new" : ""}`;
     a.onclick = () => openThread(m);
-    d.append(a);
+    col.append(a);
   }
+  d.append(col);
   const bar = document.createElement("div");
   bar.className = "actions";
-  bar.append(btn("😀", "Add reaction", (e) => pickEmoji(e.currentTarget, (n) => toggle(v.channel, m.ts, n))));
-  if (!v.thread) bar.append(btn("💬", "Reply in thread", () => openThread(m)));
+  bar.append(ibtn("smile", "Add reaction", (e) => pickEmoji(e.currentTarget, (n) => toggle(v.channel, m.ts, n))));
+  if (!v.thread) bar.append(ibtn("thread", "Reply in thread", () => openThread(m)));
   if (m.user === S.me.user_id) {
-    if (!m.subtype) bar.append(btn("✏️", "Edit", () => startEdit(v, m)));
-    bar.append(btn("🗑", "Delete", () => askDelete(v, m)));
+    if (!m.subtype) bar.append(ibtn("edit", "Edit", () => startEdit(v, m)));
+    bar.append(ibtn("trash", "Delete", () => askDelete(v, m)));
   }
   d.append(bar);
   return d;
 }
+
+// "N new messages" pill when you've scrolled up and something arrives
+function showPill() { S.pill++; const p = $("new-pill"); p.innerHTML = `${ico("down", 14)} ${S.pill} new message${S.pill === 1 ? "" : "s"}`; p.hidden = false; }
+function hidePill() { S.pill = 0; $("new-pill").hidden = true; }
+$("new-pill").onclick = () => { const b = $("messages"); b.scrollTop = b.scrollHeight; hidePill(); };
 
 // ---------- edit / delete ----------
 function startEdit(v, m) {
@@ -106,7 +189,8 @@ function startEdit(v, m) {
   const body = el?.querySelector(".body");
   if (!body) return;
   const ta = document.createElement("textarea");
-  ta.className = "edit"; ta.value = m.text || ""; ta.rows = Math.min(8, ta.value.split("\n").length + 1);
+  const { shown, picks } = fromSlackForEdit(m.text || "");
+  ta.className = "edit"; ta.value = shown; ta.rows = Math.min(8, ta.value.split("\n").length + 1);
   const hint = document.createElement("div");
   hint.className = "ts"; hint.textContent = "Enter to save · Shift+Enter for a new line · Esc to cancel";
   body.replaceWith(ta); ta.after(hint);
@@ -115,9 +199,10 @@ function startEdit(v, m) {
     if (e.key === "Escape") return paint(v, m.ts);
     if (e.key !== "Enter" || e.shiftKey || e.isComposing) return;
     e.preventDefault();
-    const text = ta.value.trim();
-    if (text === (m.text || "")) return paint(v, m.ts);
-    if (!text) { toast("A message can't be empty — delete it instead"); return; }
+    const typed = ta.value.trim();
+    if (typed === shown.trim()) return paint(v, m.ts);
+    if (!typed) { toast("A message can't be empty — delete it instead"); return; }
+    const text = toSlackText(typed, picks);
     ta.disabled = true;
     try {
       await invoke("edit_message", { channel: v.channel, ts: m.ts, text });
@@ -139,7 +224,7 @@ function askDelete(v, m) {
   });
   del.classList.add("danger");
   c.append("Delete this message? ", del, btn("Cancel", "", () => c.remove()));
-  el.append(c);
+  (el.querySelector(".mc") || el).append(c);
 }
 
 // Up-arrow in an empty composer edits your most recent message there (like Slack).
@@ -280,7 +365,7 @@ async function lightbox(f) {
 async function uploadAll(files, ctx, ta) {
   const c = ctx();
   if (!c) return;
-  let comment = ta.value.trim();
+  let comment = ta._slack ? ta._slack() : ta.value.trim();
   if (comment) ta.value = "";
   for (const f of files) {
     const name = f.name || "image.png";
@@ -296,24 +381,96 @@ async function uploadAll(files, ctx, ta) {
 }
 
 // ---------- composer ----------
+// ---------- composer: @mention / #channel autocomplete, and correct Slack escaping ----------
+const escRe = (x) => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const escHtml = (x) => x.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+// markup Slack already understands, which must not be escaped again
+const TOKEN = /(<(?:[@#!][^>\s]*|https?:\/\/[^>\s]+|mailto:[^>\s]+)>|&(?:amp|lt|gt);)/g;
+
+// What Slack needs on the wire: & < > escaped (outside its own markup), picked @names as <@U…>,
+// #channels as <#C…>, and @here / @channel / @everyone as broadcasts.
+function toSlackText(text, picks) {
+  let t = text.split(TOKEN).map((part, i) => (i % 2 ? part : escHtml(part))).join("");
+  for (const [shown, token] of [...picks].sort((a, b) => b[0].length - a[0].length))
+    t = t.replace(new RegExp(escRe(escHtml(shown)) + "(?![\\p{L}\\p{N}_])", "gu"), () => token);
+  return t.replace(/(^|\s)@(channel|here|everyone)(?![\p{L}\p{N}_])/gu, "$1<!$2>");
+}
+
+// Editing: show names instead of <@U123>, and remember the mapping so saving restores the markup.
+function fromSlackForEdit(raw) {
+  const picks = new Map();
+  const shown = raw
+    .replace(/<@([UW][A-Z0-9]+)(?:\|[^>]*)?>/g, (m, id) => { const n = "@" + (S.names[id] || id); picks.set(n, m); return n; })
+    .replace(/<#(C[A-Z0-9]+)(?:\|([^>]*))?>/g, (m, id, nm) => { const n = "#" + (nm || S.chans.find((c) => c.id === id)?.label || id); picks.set(n, m); return n; })
+    .replace(/<!(here|channel|everyone)>/g, "@$1");
+  return { shown, picks };
+}
+
+const AC = { ta: null, items: [], i: 0, start: 0, picks: null };
+const acClose = () => { $("ac").hidden = true; AC.items = []; };
+function acCandidates(kind, q) {
+  q = q.toLowerCase();
+  if (kind === "#") return S.chans.filter((c) => !c.is_dm && c.label.toLowerCase().includes(q)).sort((a, b) => Number(b.label.toLowerCase().startsWith(q)) - Number(a.label.toLowerCase().startsWith(q))).slice(0, 8).map((c) => ({ label: c.label, shown: "#" + c.label, token: `<#${c.id}>` }));
+  const out = ["here", "channel"].filter((w) => w.startsWith(q)).map((w) => ({ label: w, sub: "notify everyone here", shown: "@" + w, special: true }));
+  const names = Object.entries(S.names), hit = [];
+  for (const pass of [(n) => n.toLowerCase().startsWith(q), (n) => n.toLowerCase().includes(q)])
+    for (const [id, n] of names) { if (hit.length >= 8) break; if (pass(n) && !hit.some((h) => h.id === id)) hit.push({ id, label: n, shown: "@" + n, token: `<@${id}>` }); }
+  return [...out, ...hit].slice(0, 8);
+}
+function acRender() {
+  const pop = $("ac"), r = AC.ta.getBoundingClientRect();
+  pop.style.left = Math.max(8, r.left) + "px"; pop.style.bottom = innerHeight - r.top + 6 + "px"; pop.style.top = "auto";
+  pop.innerHTML = AC.items.map((it, i) => `<div class="it${i === AC.i ? " sel" : ""}" data-i="${i}">${it.id ? `<span class="av" style="--h:${hueOf(it.id)}">${esc((it.label[0] || "?").toUpperCase())}${S.avatars[it.id] ? `<img src="${esc(S.avatars[it.id])}" alt="">` : ""}</span>` : ""}<span>${esc(it.shown)}</span>${it.sub ? `<small>${esc(it.sub)}</small>` : ""}</div>`).join("");
+  pop.hidden = false;
+}
+function acUpdate(ta, picks) {
+  const before = ta.value.slice(0, ta.selectionStart), m = before.match(/(^|\s)([@#])([^\s@#]{0,30})$/u);
+  if (!m) return acClose();
+  const items = acCandidates(m[2], m[3]);
+  if (!items.length) return acClose();
+  Object.assign(AC, { ta, items, i: 0, start: before.length - m[3].length - 1, picks });
+  acRender();
+}
+function acPick(i) {
+  const it = AC.items[i], ta = AC.ta;
+  if (!it) return;
+  const ins = it.shown + " ", pos = ta.selectionStart;
+  ta.value = ta.value.slice(0, AC.start) + ins + ta.value.slice(pos);
+  ta.selectionStart = ta.selectionEnd = AC.start + ins.length;
+  if (!it.special) AC.picks.set(it.shown, it.token);
+  acClose(); ta.focus();
+}
+$("ac").addEventListener("mousedown", (e) => { const it = e.target.closest(".it"); if (it) { e.preventDefault(); acPick(Number(it.dataset.i)); } });
+
 function buildComposer(form, ctx) {
-  form.innerHTML = `<button type="button" class="ico" title="Attach file">📎</button><button type="button" class="ico" title="Emoji">😀</button><textarea rows="1" placeholder="Message"></textarea><input type="file" multiple hidden>`;
+  form.innerHTML = `<button type="button" class="ico" title="Attach a file">${ico("paperclip", 18)}</button><button type="button" class="ico" title="Emoji">${ico("smile", 18)}</button><textarea rows="1" placeholder="Message"></textarea><input type="file" multiple hidden>`;
   const [attach, emo] = form.querySelectorAll("button"), ta = form.querySelector("textarea"), fi = form.querySelector("input");
+  const picks = new Map();                       // "@Ann Lee" -> "<@U123>" for the names chosen from the autocomplete
+  ta._slack = () => toSlackText(ta.value.trim(), picks);
   attach.onclick = () => fi.click();
   fi.onchange = async () => { const fs = [...fi.files]; fi.value = ""; await uploadAll(fs, ctx, ta); };
   emo.onclick = () => pickEmoji(emo, (n) => { ta.value += `:${n}:`; ta.focus(); });
+  ta.addEventListener("input", () => acUpdate(ta, picks));
+  ta.addEventListener("blur", () => setTimeout(acClose, 120));
   ta.addEventListener("keydown", async (e) => {
+    if (!$("ac").hidden && AC.ta === ta) {
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); AC.i = (AC.i + (e.key === "ArrowDown" ? 1 : AC.items.length - 1)) % AC.items.length; acRender(); return; }
+      if (e.key === "Enter" || e.key === "Tab") { e.preventDefault(); acPick(AC.i); return; }
+      if (e.key === "Escape") { e.preventDefault(); acClose(); return; }
+    }
     if (e.key === "ArrowUp" && !ta.value) { const c = ctx(); if (c) { e.preventDefault(); editLast(c); } return; }
     if (e.key !== "Enter" || e.shiftKey || e.isComposing) return;
     e.preventDefault();
-    const text = ta.value.trim(), c = ctx();
-    if (!text || !c) return;
-    ta.value = "";
+    const raw = ta.value.trim(), c = ctx();
+    if (!raw || !c) return;
+    const text = toSlackText(raw, picks);
+    ta.value = ""; acClose();
     try {
       await invoke("send", { channel: c.channel, text, threadTs: c.threadTs || null });
+      picks.clear();
       if (S.context && !c.threadTs && c.channel === S.current) { const cc = S.chans.find((x) => x.id === S.current); if (cc) open(cc); }   // back to live so you see your message
     }
-    catch (err) { ta.value = text; toast("Send failed: " + err); }
+    catch (err) { ta.value = raw; toast("Send failed: " + err); }
   });
   ta.addEventListener("paste", (e) => {
     const files = [...(e.clipboardData?.files || [])];
@@ -349,9 +506,7 @@ async function openThread(m) {
     const rs = await invoke("replies", { channel: S.thread.channel, ts });
     if (!S.thread || S.thread.ts !== ts) return;
     for (const r of rs) S.thread.msgs.set(r.ts, r);
-    const frag = document.createDocumentFragment(), v = threadView();
-    for (const r of S.thread.msgs.values()) frag.append(msgEl(r, v));
-    $("thread-msgs").append(frag);
+    $("thread-msgs").append(buildNodes(threadView(), [...S.thread.msgs.values()], null));
     $("thread-msgs").scrollTop = $("thread-msgs").scrollHeight;
   } catch (e) { toast("Couldn't load thread: " + e); }
   threadTa.focus();
@@ -364,94 +519,6 @@ function closeThread() {
   $("main").classList.remove("thread-open");
 }
 $("thread-close").onclick = closeThread;
-
-// ---------- sidebar / channels ----------
-const muteMode = (id) => S.mute[id] || "all";   // "all" | "mentions" | "muted"
-const mentionsMe = (text) => !!S.me && (text || "").includes(`<@${S.me.user_id}>`);
-const threadUnread = (ch, ts) => S.threads.some((t) => t.channel === ch && t.thread_ts === ts);
-const totalUnread = () => S.unread.size + S.threads.length;
-
-function drawChannels() {
-  const q = $("filter").value.toLowerCase();
-  const nav = $("channels"); nav.textContent = "";
-  const frag = document.createDocumentFragment();
-  let last = null;
-  const unreadThreads = S.threads.filter((t) => !q || t.snippet.toLowerCase().includes(q)).sort((a, b) => (a.last_ts < b.last_ts ? 1 : -1));
-  if (unreadThreads.length) {
-    const h = document.createElement("div"); h.className = "sect"; h.textContent = "Threads"; frag.append(h);
-    for (const t of unreadThreads) {
-      const c = S.chans.find((x) => x.id === t.channel);
-      const el = document.createElement("div");
-      el.className = "ch thread unread";
-      el.textContent = `🧵 ${c ? (c.is_dm ? c.label : "#" + c.label) : ""} · ${t.snippet}${t.count > 1 ? ` (${t.count})` : ""}`;
-      el.title = t.snippet;
-      el.onclick = () => jumpTo(t.channel, t.thread_ts);
-      frag.append(el);
-    }
-  }
-  for (const c of S.chans) {
-    if (q && !c.label.toLowerCase().includes(q)) continue;
-    const sect = c.is_dm ? "Direct messages" : "Channels";
-    if (sect !== last) { const s = document.createElement("div"); s.className = "sect"; s.textContent = sect; frag.append(s); last = sect; }
-    const el = document.createElement("div");
-    const mode = muteMode(c.id);
-    el.className = "ch" + (c.id === S.current ? " sel" : "") + (mode === "muted" ? " muted" : mode === "mentions" ? " mentions" : "") + (mode !== "muted" && S.unread.has(c.id) ? " unread" : "");
-    el.textContent = (c.is_dm ? "● " : c.is_private ? "🔒 " : "# ") + c.label + (mode === "muted" ? " 🔕" : mode === "mentions" ? " @" : "");
-    el.onclick = () => open(c);
-    el.oncontextmenu = (e) => { e.preventDefault(); showCtx(e.clientX, e.clientY, c); };
-    frag.append(el);
-  }
-  nav.append(frag);
-  const n = totalUnread();
-  document.title = n ? `(${n}) Brisk` : "Brisk";
-  if (n !== S.lastUnreadCount) { S.lastUnreadCount = n; invoke("set_unread", { count: n }).catch(() => {}); }
-}
-
-// ---------- per-channel mute (local to Brisk: Slack's API can't see or set mute) ----------
-// all      = default: notify and badge for everything
-// mentions = only messages that @mention you notify or badge (channels only)
-// muted    = no notifications, no badge; skipped by unread scans
-const MODE_LABEL = { all: "🔔 Notify for everything", mentions: "@ Mentions only", muted: "🔕 Mute" };
-
-async function setMute(c, mode) {
-  if (muteMode(c.id) === mode) return;
-  try { await invoke("set_channel_mute", { channel: c.id, mode }); }
-  catch (e) { return toast("Couldn't save mute setting: " + e); }
-  mode === "all" ? delete S.mute[c.id] : (S.mute[c.id] = mode);
-  if (mode !== "all") S.unread.delete(c.id);   // anything shown before may not have been a mention
-  drawChannels(); drawChanMute();
-  toast(`${c.is_dm ? "" : "#"}${c.label}: ${MODE_LABEL[mode].replace(/^\S+ /, "").toLowerCase()}`);
-  if (mode === "all") syncUnread(true);        // it may have unread messages we ignored
-}
-
-function drawChanMute() {
-  const c = S.chans.find((x) => x.id === S.current), b = $("chan-mute");
-  b.hidden = !c;
-  if (!c) return;
-  const mode = muteMode(c.id);
-  b.textContent = { all: "🔔", mentions: "@", muted: "🔕" }[mode];
-  b.title = "Notifications: " + MODE_LABEL[mode].replace(/^\S+ /, "") + " (click to change)";
-  b.onclick = () => { const r = b.getBoundingClientRect(); showCtx(r.right - 190, r.bottom + 4, c); };
-}
-
-function showMenu(x, y, items) {
-  const m = $("ctx");
-  m.textContent = "";
-  for (const it of items) m.append(btn(it.label, "", () => { hideCtx(); it.fn(); }));
-  m.hidden = false;
-  m.style.left = Math.max(8, Math.min(x, innerWidth - 250)) + "px";
-  m.style.top = Math.max(8, Math.min(y, innerHeight - 40 - items.length * 32)) + "px";
-}
-
-function showCtx(x, y, c) {
-  const cur = muteMode(c.id);
-  const modes = c.is_dm ? ["all", "muted"] : ["all", "mentions", "muted"];   // DMs have no @mentions
-  showMenu(x, y, modes.map((mode) => ({ label: (mode === cur ? "✓ " : "\u2003") + MODE_LABEL[mode], fn: () => setMute(c, mode) })));
-}
-const hideCtx = () => { $("ctx").hidden = true; };
-document.addEventListener("mousedown", (e) => { if (!e.target.closest("#ctx")) hideCtx(); });
-document.addEventListener("keydown", (e) => { if (e.key === "Escape") hideCtx(); });
-window.addEventListener("blur", hideCtx);
 
 // ---------- read state sync ----------
 // Moves Slack's read cursor to the newest message once you're looking at the bottom of the
@@ -483,15 +550,10 @@ window.addEventListener("focus", () => {
   markRead(); syncUnread(false);
   if (S.thread) invoke("mark_thread_read", { channel: S.thread.channel, threadTs: S.thread.ts }).catch(() => {});
 });
-listen("unread-state", ({ payload: { channel, unread } }) => {
-  if (muteMode(channel) !== "all") return;   // mentions-only/muted channels are only badged by live @mentions
-  if (unread && channel !== S.current) S.unread.add(channel); else S.unread.delete(channel);
-  drawChannels();
-});
 
 async function open(c, aroundTs) {
   closeThread();
-  S.current = c.id; S.oldest = null; S.done = false; S.msgs = new Map(); S.unread.delete(c.id);
+  S.current = c.id; S.oldest = null; S.done = false; S.msgs = new Map(); clearUnread(c.id); hidePill();
   S.context = aroundTs ? { ts: aroundTs } : null;      // viewing a window around a search result, not the live bottom
   $("context-bar").hidden = !aroundTs;
   invoke("set_current", { channel: c.id }).catch(() => {});
@@ -515,9 +577,10 @@ async function loadMore(first) {
     if (ch !== S.current) return;
     if (!page.length) { S.done = true; return; }
     S.oldest = page[page.length - 1].ts;
-    const prevH = box.scrollHeight, frag = document.createDocumentFragment(), v = mainView();
-    for (const m of page.slice().reverse()) { S.msgs.set(m.ts, m); frag.append(msgEl(m, v)); }
-    box.prepend(frag);
+    const prevH = box.scrollHeight, v = mainView(), asc = page.slice().reverse();
+    for (const m of asc) S.msgs.set(m.ts, m);
+    prependMsgs(v, asc);
+    noteActive(ch, page[0].ts);
     if (around) {
       const el = box.querySelector(`[data-ts="${around}"]`);
       el ? flash(el) : toast("That message isn't available any more (it may have been deleted)", 5000);
@@ -525,21 +588,29 @@ async function loadMore(first) {
   } catch (e) { toast("Couldn't load messages: " + e); }
   finally { S.loading = false; }
 }
-$("messages").addEventListener("scroll", (e) => { if (e.target.scrollTop < 200) loadMore(false); markRead(); });
+$("messages").addEventListener("scroll", (e) => {
+  const b = e.target;
+  if (b.scrollTop < 200) loadMore(false);
+  if (b.scrollHeight - b.scrollTop - b.clientHeight < 80) hidePill();
+  markRead();
+});
 
-$("filter").addEventListener("input", drawChannels);
+$("filter").addEventListener("input", () => drawChannels());
 $("filter").addEventListener("keydown", (e) => {
   if (e.key === "Enter") { const c = S.chans.find((c) => c.label.toLowerCase().includes($("filter").value.toLowerCase())); if (c) { $("filter").value = ""; open(c); } }
-  if (e.key === "Escape") { $("filter").value = ""; drawChannels(); mainTa.focus(); }
+  if (e.key === "Escape") { $("filter").value = ""; drawChannels(); if (!$("composer").hidden) mainTa.focus(); }
 });
 document.addEventListener("keydown", (e) => { if (e.ctrlKey && e.key === "k") { e.preventDefault(); $("filter").focus(); } });
 
-function drawMute() { $("mute").textContent = S.muted ? "🔕" : "🔔"; $("mute").title = S.muted ? "Notifications off" : "Notifications on (DMs, @mentions, keywords, followed threads)"; }
+function drawMute() {
+  $("mute").innerHTML = ico(S.muted ? "bell-off" : "bell");
+  $("mute").classList.toggle("on", S.muted);
+  $("mute").title = S.muted ? "Desktop notifications are off (click to turn on)" : "Desktop notifications are on (click to turn off)";
+}
 $("mute").onclick = () => {
   S.muted = !S.muted; localStorage.setItem("muted", S.muted ? "1" : "0");
   invoke("set_muted", { muted: S.muted }); drawMute();
 };
-$("signout").onclick = async () => { await invoke("sign_out"); location.reload(); };
 
 // ---------- live events ----------
 function upsert(channel, msg) {
@@ -572,9 +643,10 @@ function onEvent(ev) {
   }
   if (ev.channel === S.current) { if (!S.context) { appendMsg(mainView(), ev); markRead(); } }
   else if (ev.user !== S.me?.user_id && !isReply) {
-    const mode = muteMode(ev.channel);
-    if (mode === "all" || (mode === "mentions" && (mentionsMe(ev.text) || ev.brisk_keyword))) { S.unread.add(ev.channel); drawChannels(); }
+    const mode = muteMode(ev.channel), mention = mentionsMe(ev.text) || !!ev.brisk_keyword;
+    if (mode === "all" || mode === "everything" || (mode === "mentions" && mention)) bumpUnread(ev.channel, mention);
   }
+  if (!isReply) noteActive(ev.channel, ev.ts);
 }
 listen("slack-event", ({ payload }) => { try { onEvent(payload); } catch (e) { console.error(e); } });
 
@@ -736,6 +808,63 @@ async function showHistory(channel, m) {
   $("history").showModal();
 }
 
+// ---------- live connection + notification diagnostics ----------
+const agoText = (sec) => { const d = Math.max(0, Math.round(Date.now() / 1000 - sec)); return d < 60 ? `${d}s` : d < 3600 ? `${Math.round(d / 60)} min` : `${Math.round(d / 3600)} h`; };
+function rtReason(e) {
+  if (!e) return "";
+  if (/invalid_auth|not_authed|token_revoked|account_inactive|invalid_token/.test(e)) return "Slack rejected the app-level token. Sign out and enter it again.";
+  if (/missing_scope|not_allowed/.test(e)) return "The app-level token needs the connections:write scope.";
+  if (/dns|connect|timed out|http|network|tls|handshake/i.test(e)) return "Check your internet connection (or a firewall/VPN blocking Slack).";
+  return e;
+}
+function rtInfo(rt) {
+  switch (rt.state) {
+    case "connected": return ["ok", "Live connection to Slack is working" + (rt.last_event ? `. Last message received ${agoText(rt.last_event)} ago.` : ". Waiting for the first message.")];
+    case "connecting": return ["warn", "Connecting to Slack…"];
+    case "retrying": return ["warn", "The live connection dropped, reconnecting. " + rtReason(rt.error)];
+    default: return ["bad", "Can't reach Slack's live feed. " + rtReason(rt.error)];
+  }
+}
+let bannerTimer;
+function drawConn() {
+  const [cls, text] = rtInfo(S.rt), c = $("conn"), b = $("banner");
+  c.className = "conn " + cls; c.title = text;
+  clearTimeout(bannerTimer);
+  const show = () => { b.hidden = false; b.className = cls === "bad" ? "" : "warn"; b.textContent = "Not receiving live updates. " + text + " New messages and notifications are paused until it reconnects."; };
+  if (S.rt.state === "connected") b.hidden = true;
+  else if (S.rt.state === "connecting") bannerTimer = setTimeout(show, 12000);   // a normal start takes a second or two
+  else show();
+}
+listen("realtime-status", ({ payload }) => { S.rt = payload; drawConn(); });
+let lastNotifyFail = 0;
+listen("notify-failed", ({ payload }) => {
+  if (Date.now() - lastNotifyFail < 300000) return;   // once in a while is enough
+  lastNotifyFail = Date.now();
+  toast("Windows wouldn't show a notification: " + payload + " (Settings > Notifications has a test button)", 9000);
+});
+
+async function drawNotifications() {
+  const rt = await invoke("realtime_status").catch(() => S.rt);
+  S.rt = rt || S.rt; drawConn();
+  const [cls, text] = rtInfo(S.rt);
+  $("rt-line").innerHTML = `<span class="conn ${cls}"></span><span>${esc(text)}</span>`;
+  const log = (await invoke("notification_log").catch(() => [])) || [];
+  const box = $("notif-log"); box.textContent = "";
+  if (!log.length) { box.textContent = "Nothing has arrived yet. Messages show up here with the reason each one did or didn't notify."; return; }
+  for (const e of log) {
+    const row = document.createElement("div");
+    row.innerHTML = `<span class="${e.shown ? "ok" : ""}">${new Date(e.at * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</span><span>${esc(e.who)} in ${esc(e.place)}<small>${e.shown ? "Notification shown" : esc(e.outcome)}</small></span>`;
+    box.append(row);
+  }
+}
+$("notif-test").onclick = async () => {
+  const r = $("notif-result");
+  r.textContent = "Sending…";
+  try { r.textContent = `Sent (${await invoke("test_notification")}). If nothing appeared on screen, check Do not disturb / Focus assist and the Brisk switch in Windows notification settings.`; }
+  catch (e) { r.textContent = `Windows didn't accept it: ${e}. Open Windows notification settings below and check that Brisk is allowed.`; }
+};
+$("notif-open").onclick = () => invoke("open_notification_settings");
+
 // ---------- keyword alerts + do-not-disturb (local to Brisk) ----------
 const DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 
@@ -769,7 +898,7 @@ function drawSettings() {
   });
 }
 
-function openSettings() { drawSettings(); drawGeneral(); $("settings").showModal(); }
+function openSettings() { drawSettings(); drawGeneral(); drawNotifications(); $("settings").showModal(); }
 $("open-settings").onclick = openSettings;
 $("kw-add").onclick = addKeywords;
 $("kw-input").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); addKeywords(); } });
@@ -816,9 +945,10 @@ listen("dnd-state", ({ payload }) => { S.dnd = payload; drawDnd(); });
 
 // ---------- toast ----------
 let toastTimer;
-function toast(msg, ms = 3500) {
+function toast(msg, ms = 3500, action) {
   const t = $("toast");
   t.textContent = msg; t.hidden = false;
+  if (action) { const b = btn(action.label, "", () => { t.hidden = true; action.fn(); }); t.append(b); }
   clearTimeout(toastTimer);
   if (ms) toastTimer = setTimeout(() => (t.hidden = true), ms);
 }
@@ -961,6 +1091,9 @@ async function start({ fresh = false } = {}) {
   invoke("set_muted", { muted: S.muted });
   invoke("emoji_list").then((m) => { S.custom = m || {}; }).catch(() => {});   // custom emoji load in the background
   S.names = await invoke("user_names");
+  S.avatars = (await invoke("user_avatars").catch(() => ({}))) || {};
+  loadLayout();                                    // this workspace's sidebar sections, order and sort
+  invoke("realtime_status").then((rt) => { if (rt) { S.rt = rt; drawConn(); } }).catch(() => {});
   S.settings = (await invoke("get_settings")) || S.settings;
   S.mute = (await invoke("mute_modes")) || {};
   S.threads = (await invoke("unread_threads")) || [];
@@ -973,4 +1106,4 @@ async function start({ fresh = false } = {}) {
   } else { $("onboard").hidden = true; $("main").hidden = false; }
 }
 
-invoke("has_tokens").then((ok) => (ok ? start() : showOnboarding(0)));
+// (boot.js starts everything once every script has loaded)

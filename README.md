@@ -24,9 +24,21 @@ Brisk needs Windows 10 or 11 (the WebView2 runtime comes with them; the installe
 | `Ctrl` `G` | Search messages (Slack's operators work: `from:@ann in:#ops has:link`) |
 | 🌙 | Pause notifications for a while |
 | ⚙ | Keyword alerts, do-not-disturb schedule, start with Windows |
-| Right-click a channel | Notify for everything / mentions only / mute |
+| Right-click a channel | Pin, move to a section, hide, and choose its notifications (default / every message / mentions only / mute) |
+| `…` beside the filter box | Sort, show only unread, new section, auto-organize, import starred |
+| Drag a channel or section | Reorder and organize; drag the edge of the sidebar or thread panel to resize it |
+| `Ctrl` `+` / `-` / `0` | Zoom the whole app in, out, or back to normal |
+| `Alt` `↑` / `↓` | Previous / next conversation |
+| `@` or `#` in the message box | Autocomplete people and channels (they become real Slack mentions) |
 
 Closing the window keeps Brisk running in the tray so notifications still arrive. Quit it from the tray icon.
+
+Unread conversations are bold with a count (red for direct messages and @mentions). Slack doesn't share your sidebar
+sections or mute settings with other apps, so Brisk keeps its own layout (sections, pins, hidden channels, sort order)
+on this computer; **Organize** can group channels by name prefix or bring in the conversations you starred in Slack.
+
+If notifications don't show up: Settings has a **test notification** button, the state of the live connection to Slack,
+and a log of why each recent message did or didn't notify.
 
 ## Remove it, completely
 
@@ -39,8 +51,8 @@ What Brisk stores, and that the uninstaller removes:
 | What | Where |
 |---|---|
 | Program files, shortcuts, Apps entry | `%LOCALAPPDATA%\Brisk`, Start menu, Desktop |
-| Settings, cached messages, muted channels | `%APPDATA%\com.thedressoutlet.brisk` |
-| Web view profile | `%LOCALAPPDATA%\com.thedressoutlet.brisk` |
+| Settings, cached messages, muted channels, window size | `%APPDATA%\com.thedressoutlet.brisk` |
+| Web view profile (also holds your sidebar layout and zoom level) | `%LOCALAPPDATA%\com.thedressoutlet.brisk` |
 | Slack sign-in (two tokens) | Windows Credential Manager (`user.brisk`, `app.brisk`) |
 | Start with Windows | `HKCU\...\Run\Brisk` |
 | Records Windows keeps about Brisk | notification settings, tray-icon preference, cached app name |

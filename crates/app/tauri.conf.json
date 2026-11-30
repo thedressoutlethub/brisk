@@ -15,13 +15,13 @@
         "visible": false,
         "width": 1100,
         "height": 720,
-        "minWidth": 700,
-        "minHeight": 480,
+        "minWidth": 480,
+        "minHeight": 360, "zoomHotkeysEnabled": true,
         "dragDropEnabled": false
       }
     ],
     "security": {
-      "csp": "default-src 'self'; img-src 'self' blob: data: https://*.slack-edge.com https://*.slack.com; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost"
+      "csp": "default-src 'self'; img-src 'self' blob: data: https://*.slack-edge.com https://*.slack.com https://*.gravatar.com https://*.wp.com; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost"
     }
   },
   "bundle": {

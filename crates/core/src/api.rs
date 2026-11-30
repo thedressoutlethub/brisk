@@ -216,10 +216,42 @@ impl Client {
         self.call("conversations.mark", json!({"channel":channel,"ts":ts})).await.map(|_| ())
     }
 
-    /// Whether the conversation has unread messages for this user.
-    pub async fn is_unread(&self, channel: &str) -> Result<bool> {
+    /// How many unread messages this conversation has for the user (capped at 999).
+    /// Uses Slack's own counter when `conversations.info` provides one; otherwise counts the
+    /// messages newer than the read cursor (one extra call, only when there may be any).
+    pub async fn unread_count(&self, channel: &str, me: &str) -> Result<u32> {
         let v = self.call("conversations.info", json!({"channel":channel})).await?;
-        Ok(parse_unread(&v["channel"]))
+        let info = parse_unread_info(&v["channel"]);
+        if let Some(n) = info.count {
+            return Ok(n.min(999) as u32);
+        }
+        let Some(read) = info.last_read.filter(|r| !r.is_empty() && !r.starts_with("0000000000")) else {
+            return Ok(0); // never read: no cursor to count from
+        };
+        if info.latest.as_deref().is_some_and(|l| l <= read.as_str()) {
+            return Ok(0);
+        }
+        let msgs = self.history_range(channel, 100, Some(&read), None, false).await?;
+        Ok(count_unread_messages(&msgs, me))
+    }
+
+    /// Conversations the user starred in Slack (the one piece of "sidebar organisation" the API exposes).
+    pub async fn starred_conversations(&self) -> Result<Vec<String>> {
+        let mut out = vec![];
+        for page in 1..=5 {
+            let v = self.call("stars.list", json!({"count":100,"page":page})).await?;
+            for it in v["items"].as_array().into_iter().flatten() {
+                if matches!(it["type"].as_str(), Some("channel" | "group" | "im" | "mpim")) {
+                    if let Some(c) = it["channel"].as_str() {
+                        out.push(c.to_string());
+                    }
+                }
+            }
+            if page >= v["paging"]["pages"].as_u64().unwrap_or(1) {
+                break;
+            }
+        }
+        Ok(out)
     }
 
     /// Custom emoji: name -> image URL, or `alias:other_name`.
@@ -346,6 +378,30 @@ pub fn parse_search(v: &Value) -> SearchPage {
     }
 }
 
+#[derive(Debug, Default, PartialEq)]
+pub struct UnreadInfo {
+    pub count: Option<u64>,
+    pub last_read: Option<String>,
+    pub latest: Option<String>,
+}
+
+/// Pulls what we need out of a `conversations.info` channel object.
+pub fn parse_unread_info(c: &Value) -> UnreadInfo {
+    UnreadInfo {
+        count: c["unread_count_display"].as_u64().or_else(|| c["unread_count"].as_u64()),
+        last_read: c["last_read"].as_str().map(Into::into),
+        latest: c["latest"]["ts"].as_str().or_else(|| c["latest"].as_str()).map(Into::into),
+    }
+}
+
+/// Messages that count as unread: other people's real messages, not our own or join/leave noise.
+pub fn count_unread_messages(msgs: &[Message], me: &str) -> u32 {
+    msgs.iter()
+        .filter(|m| m.user.as_deref() != Some(me))
+        .filter(|m| matches!(m.subtype.as_deref(), None | Some("file_share" | "thread_broadcast" | "bot_message")))
+        .count() as u32
+}
+
 /// Reads unread state from a `conversations.info` channel object. Prefers Slack's own
 /// counters, falling back to comparing the newest message against the read cursor.
 pub fn parse_unread(c: &Value) -> bool {
@@ -425,6 +481,24 @@ mod tests {
         for part in ["channel=c1", "limit=25", "oldest=1.0", "latest=2.0", "inclusive=true"] {
             assert!(body.contains(part), "missing {part} in {body}");
         }
+    }
+
+    #[test]
+    fn unread_info_prefers_counters_and_keeps_the_cursor() {
+        let i = parse_unread_info(&json!({"unread_count_display": 4, "last_read": "5.0", "latest": {"ts": "9.0"}}));
+        assert_eq!((i.count, i.last_read.as_deref(), i.latest.as_deref()), (Some(4), Some("5.0"), Some("9.0")));
+        assert_eq!(parse_unread_info(&json!({"unread_count": 2})).count, Some(2));
+        assert_eq!(parse_unread_info(&json!({"last_read": "5.0"})).count, None, "no counter: caller counts messages");
+    }
+
+    #[test]
+    fn unread_messages_exclude_own_and_noise() {
+        let m = |user: &str, subtype: Option<&str>| Message {
+            ts: "1.0".into(), user: Some(user.into()), subtype: subtype.map(Into::into), ..Default::default()
+        };
+        let msgs = vec![m("U2", None), m("U1", None), m("U3", Some("channel_join")), m("U4", Some("file_share")), m("U5", Some("bot_message"))];
+        assert_eq!(count_unread_messages(&msgs, "U1"), 3, "own message and join/leave notices don't count");
+        assert_eq!(count_unread_messages(&[], "U1"), 0);
     }
 
     #[test]

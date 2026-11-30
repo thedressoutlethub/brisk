@@ -9,7 +9,7 @@ use brisk_core::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
@@ -25,6 +25,7 @@ use tauri::{
     AppHandle, Emitter, Manager, State, UserAttentionType, WindowEvent,
 };
 use tauri_plugin_notification::NotificationExt;
+use tauri_plugin_window_state::{AppHandleExt, StateFlags};
 
 mod autostart;
 
@@ -46,6 +47,12 @@ struct Session {
     /// Local to Brisk (Slack's API can't see or set mute), persisted per workspace.
     mute: Mutex<HashMap<String, String>>,
     mute_path: PathBuf,
+    /// user id -> profile picture URL (public CDN links, no token needed)
+    avatars: Mutex<HashMap<String, String>>,
+    /// state of the live (Socket Mode) connection, shown in the UI
+    rt: Mutex<Rt>,
+    /// the last notification decisions, so "why didn't I get one?" has an answer
+    notif_log: Mutex<VecDeque<NotifLog>>,
     /// keyword alerts + do-not-disturb, persisted per workspace
     settings: Mutex<Settings>,
     settings_path: PathBuf,
@@ -135,9 +142,93 @@ async fn sign_out(state: State<'_, AppState>) -> Result<(), String> {
     Ok(())
 }
 
+// ---------- live connection + notification diagnostics ----------
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+}
+
+#[derive(Clone, Default, Serialize)]
+struct Rt {
+    /// "connecting" | "connected" | "retrying" | "offline"
+    state: String,
+    error: Option<String>,
+    last_event: Option<i64>,
+    since: i64,
+}
+
+fn set_rt(app: &AppHandle, s: &Session, state: &str, error: Option<String>) {
+    let snap = {
+        let mut rt = s.rt.lock().unwrap();
+        rt.state = state.into();
+        rt.error = error;
+        rt.since = now_secs();
+        rt.clone()
+    };
+    let _ = app.emit("realtime-status", snap);
+}
+
+#[derive(Clone, Serialize)]
+struct NotifLog {
+    at: i64,
+    who: String,
+    place: String,
+    outcome: String,
+    shown: bool,
+}
+
+const NOTIF_LOG_CAP: usize = 30;
+
+fn push_log(log: &mut VecDeque<NotifLog>, entry: NotifLog) {
+    log.push_back(entry);
+    while log.len() > NOTIF_LOG_CAP {
+        log.pop_front();
+    }
+}
+
+enum Decision {
+    Shown,
+    Skipped(&'static str),
+    Failed(String),
+}
+
+#[tauri::command]
+async fn realtime_status(state: State<'_, AppState>) -> Result<Rt, String> {
+    Ok(session(&state).await?.rt.lock().unwrap().clone())
+}
+
+#[tauri::command]
+async fn notification_log(state: State<'_, AppState>) -> Result<Vec<NotifLog>, String> {
+    Ok(session(&state).await?.notif_log.lock().unwrap().iter().rev().cloned().collect())
+}
+
+/// Sends a real toast right now (ignores do-not-disturb) and says how it went.
+#[tauri::command]
+fn test_notification(app: AppHandle) -> Result<String, String> {
+    show_notification(&app, "Brisk test notification", "If you can read this, notifications work on this PC.", json!({}))
+}
+
+/// Opens Windows' notification settings (where Focus assist / per-app switches live).
+#[tauri::command]
+fn open_notification_settings() {
+    #[cfg(windows)]
+    let _ = std::process::Command::new("explorer").arg("ms-settings:notifications").spawn();
+}
+
+#[tauri::command]
+async fn user_avatars(state: State<'_, AppState>) -> Result<HashMap<String, String>, String> {
+    Ok(session(&state).await?.avatars.lock().unwrap().clone())
+}
+
+/// Conversations starred in Slack: the only part of your Slack sidebar layout the API shares.
+#[tauri::command]
+async fn starred(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    session(&state).await?.client.starred_conversations().await.map_err(err)
+}
+
 // ---------- per-channel mute ----------
 
-const MODES: [&str; 2] = ["muted", "mentions"];
+const MODES: [&str; 3] = ["muted", "mentions", "everything"];
 
 fn load_json<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
     std::fs::read_to_string(path).ok().and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default()
@@ -530,8 +621,9 @@ fn update_tray(app: &AppHandle) {
 
 /// Windows: a native toast whose click brings Brisk forward and tells the UI where to go.
 /// (tauri-plugin-notification has no click callback on desktop.) Other platforms use the plugin.
+/// Returns how it was shown, or why it couldn't be.
 #[cfg(windows)]
-fn show_notification(app: &AppHandle, title: &str, body: &str, target: Value) {
+fn show_notification(app: &AppHandle, title: &str, body: &str, target: Value) -> Result<String, String> {
     use tauri_winrt_notification::Toast;
     // Same rule as the plugin: our own AUMID only when installed; dev/target builds borrow PowerShell's.
     let installed = std::env::current_exe()
@@ -549,32 +641,43 @@ fn show_notification(app: &AppHandle, title: &str, body: &str, target: Value) {
             Ok(())
         })
         .show();
-    if shown.is_err() {
-        let _ = app.notification().builder().title(title).body(body).show();
+    match shown {
+        Ok(()) if installed => Ok("Windows toast".into()),
+        Ok(()) => Ok("Windows toast (this copy isn't installed, so Windows labels it PowerShell)".into()),
+        Err(e) => app
+            .notification()
+            .builder()
+            .title(title)
+            .body(body)
+            .show()
+            .map(|_| format!("fallback notification (the toast failed: {e})"))
+            .map_err(|e2| format!("toast: {e}; fallback: {e2}")),
     }
 }
 
 #[cfg(not(windows))]
-fn show_notification(app: &AppHandle, title: &str, body: &str, _target: Value) {
-    let _ = app.notification().builder().title(title).body(body).show();
+fn show_notification(app: &AppHandle, title: &str, body: &str, _target: Value) -> Result<String, String> {
+    app.notification().builder().title(title).body(body).show().map(|_| "notification".to_string()).map_err(|e| e.to_string())
 }
 
-fn notify(app: &AppHandle, s: &Session, muted: &AtomicBool, ev: &Value, followed: bool) {
+fn notify_decide(app: &AppHandle, s: &Session, muted: &AtomicBool, ev: &Value, followed: bool) -> Decision {
+    use Decision::*;
     if muted.load(Relaxed) {
-        return;
+        return Skipped("Desktop notifications are switched off (the bell in the sidebar)");
     }
     let user = ev["user"].as_str().unwrap_or("");
-    if user == s.me {
-        return;
-    }
     let ch = ev["channel"].as_str().unwrap_or("");
     let text = ev["text"].as_str().unwrap_or("");
     let keyword = ev["brisk_keyword"].as_str();
-    match s.mute.lock().unwrap().get(ch).map(String::as_str) {
-        Some("muted") => return,
-        Some("mentions") if keyword.is_none() && !text.contains(&format!("<@{}>", s.me)) => return,
+    let mode = s.mute.lock().unwrap().get(ch).cloned();
+    match mode.as_deref() {
+        Some("muted") => return Skipped("This conversation is muted"),
+        Some("mentions") if keyword.is_none() && !text.contains(&format!("<@{}>", s.me)) => {
+            return Skipped("Mentions-only conversation, and this message doesn't @mention you")
+        }
         _ => {}
     }
+    let every = mode.as_deref() == Some("everything");
     let (label, dm) = s
         .chans
         .lock()
@@ -584,17 +687,19 @@ fn notify(app: &AppHandle, s: &Session, muted: &AtomicBool, ev: &Value, followed
         .unwrap_or_else(|| (String::new(), ch.starts_with('D')));
     let mention = text.contains(&format!("<@{}>", s.me))
         || ["<!channel>", "<!here>", "<!everyone>"].iter().any(|t| text.contains(t));
-    if !(dm || mention || followed || keyword.is_some()) {
-        return;
+    if !(dm || mention || followed || keyword.is_some() || every) {
+        return Skipped(
+            "Regular channel message: channels notify for @you, your keywords and threads you follow (choose “Every message” on the channel to change that)",
+        );
     }
     // do not disturb: no toast, no taskbar flash (badges still update); DMs optionally break through
     if dnd_now(s) && !(dm && s.settings.lock().unwrap().dnd.allow_dms) {
-        return;
+        return Skipped("Do not disturb is on");
     }
     let win = app.get_webview_window("main");
     let focused = win.as_ref().and_then(|w| w.is_focused().ok()).unwrap_or(false);
     if focused && *s.current.lock().unwrap() == ch {
-        return;
+        return Skipped("You're looking at this conversation");
     }
     let (sender, body) = {
         let users = s.users.lock().unwrap();
@@ -620,9 +725,40 @@ fn notify(app: &AppHandle, s: &Session, muted: &AtomicBool, ev: &Value, followed
     };
     // clicking the toast opens this conversation (and the thread, for replies)
     let thread = ev["thread_ts"].as_str().filter(|t| Some(*t) != ev["ts"].as_str());
-    show_notification(app, &title, &body, json!({ "channel": ch, "thread_ts": thread }));
+    let shown = show_notification(app, &title, &body, json!({ "channel": ch, "thread_ts": thread }));
     if let (Some(w), false) = (win, focused) {
         let _ = w.request_user_attention(Some(UserAttentionType::Informational));
+    }
+    match shown {
+        Ok(_) => Shown,
+        Err(e) => Failed(e),
+    }
+}
+
+/// Decides, shows, and records the outcome (visible in Settings > Notifications).
+fn notify(app: &AppHandle, s: &Session, muted: &AtomicBool, ev: &Value, followed: bool) {
+    let user = ev["user"].as_str().unwrap_or("");
+    if user == s.me {
+        return; // our own messages never notify and aren't worth logging
+    }
+    let decision = notify_decide(app, s, muted, ev, followed);
+    let ch = ev["channel"].as_str().unwrap_or("");
+    let place = s
+        .chans
+        .lock()
+        .unwrap()
+        .get(ch)
+        .map(|(l, dm)| if *dm { l.clone() } else { format!("#{l}") })
+        .unwrap_or_else(|| ch.to_string());
+    let who = s.users.lock().unwrap().get(user).cloned().or_else(|| ev["username"].as_str().map(String::from)).unwrap_or_else(|| "Someone".into());
+    let (outcome, shown) = match &decision {
+        Decision::Shown => ("Shown".to_string(), true),
+        Decision::Skipped(why) => (why.to_string(), false),
+        Decision::Failed(e) => (format!("Windows didn't show it: {e}"), false),
+    };
+    push_log(&mut s.notif_log.lock().unwrap(), NotifLog { at: now_secs(), who, place, outcome, shown });
+    if let Decision::Failed(e) = decision {
+        let _ = app.emit("notify-failed", e); // the UI tells the person instead of failing silently
     }
 }
 
@@ -683,10 +819,13 @@ async fn connect(app: AppHandle, state: State<'_, AppState>) -> Result<Value, St
     let threads_path = dir.join(format!("{team}.threads.json"));
     let settings_path = dir.join(format!("{team}.settings.json"));
 
-    let users: HashMap<String, String> = client
-        .users()
-        .await
-        .map_err(err)?
+    let all_users = client.users().await.map_err(err)?;
+    let avatars: HashMap<String, String> = all_users
+        .iter()
+        .filter(|u| !u.deleted)
+        .filter_map(|u| Some((u.id.clone(), u.profile.as_ref()?.image_48.clone().filter(|i| i.starts_with("https://"))?)))
+        .collect();
+    let users: HashMap<String, String> = all_users
         .into_iter()
         .filter(|u| !u.deleted)
         .map(|u| (u.id, u.real_name.filter(|n| !n.is_empty()).unwrap_or(u.name)))
@@ -700,6 +839,9 @@ async fn connect(app: AppHandle, state: State<'_, AppState>) -> Result<Value, St
         chans: Mutex::new(HashMap::new()),
         current: Mutex::new(String::new()),
         scanning: AtomicBool::new(false),
+        avatars: Mutex::new(avatars),
+        rt: Mutex::new(Rt { state: "connecting".into(), ..Default::default() }),
+        notif_log: Mutex::new(VecDeque::new()),
         mute: Mutex::new(load_mutes(&mute_path)),
         mute_path,
         settings: Mutex::new(load_json::<Settings>(&settings_path).normalized()),
@@ -726,11 +868,14 @@ async fn connect(app: AppHandle, state: State<'_, AppState>) -> Result<Value, St
         })
     };
 
-    // Realtime loop: reconnects forever, with a short backoff on errors.
+    // Realtime loop: reconnects forever. Its state is reported to the UI (and kept for Settings), and
+    // failures back off 2s, 4s ... 60s instead of hammering Slack.
     let socket_client = Client::new(app_tok);
     let muted = state.muted.clone();
     let realtime = async_runtime::spawn(async move {
+        let mut failures: u32 = 0;
         loop {
+            set_rt(&app, &session, "connecting", None);
             match socket_client.socket_url().await {
                 Ok(url) => {
                     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
@@ -738,18 +883,36 @@ async fn connect(app: AppHandle, state: State<'_, AppState>) -> Result<Value, St
                         let (app, session, muted) = (app.clone(), session.clone(), muted.clone());
                         async_runtime::spawn(async move {
                             while let Some(mut ev) = rx.recv().await {
+                                if ev["type"] == "brisk_hello" {
+                                    set_rt(&app, &session, "connected", None);
+                                    continue;
+                                }
+                                session.rt.lock().unwrap().last_event = Some(now_secs());
                                 annotate_keyword(&session, &mut ev);
                                 handle_event(&app, &session, &muted, &ev);
                                 let _ = app.emit("slack-event", ev);
                             }
                         })
                     };
-                    let _ = socket::run(&url, tx).await;
+                    let result = socket::run(&url, tx).await;
                     fwd.abort();
+                    let was_live = session.rt.lock().unwrap().state == "connected";
+                    if was_live {
+                        failures = 0; // a healthy session ended: reconnect straight away
+                    } else {
+                        failures += 1;
+                    }
+                    if let Err(e) = result {
+                        set_rt(&app, &session, "retrying", Some(e.to_string()));
+                    }
                 }
-                Err(_) => tokio::time::sleep(std::time::Duration::from_secs(5)).await,
+                Err(e) => {
+                    failures += 1;
+                    set_rt(&app, &session, "offline", Some(e.to_string()));
+                }
             }
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            let wait = if failures == 0 { 1 } else { (1u64 << failures.min(6)).min(60) };
+            tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
         }
     });
 
@@ -800,7 +963,7 @@ async fn conversations(state: State<'_, AppState>) -> Result<Vec<Value>, String>
                 c.name.clone().unwrap_or_else(|| "group".into())
             };
             map.insert(c.id.clone(), (label.clone(), is_dm));
-            json!({ "id": c.id, "label": label, "is_dm": is_dm, "is_private": c.is_private })
+            json!({ "id": c.id, "label": label, "is_dm": is_dm, "is_private": c.is_private, "user": c.user })
         })
         .collect())
 }
@@ -926,32 +1089,59 @@ async fn mark_read(state: State<'_, AppState>, channel: String, ts: String) -> R
     session(&state).await?.client.mark(&channel, &ts).await.map_err(err)
 }
 
-/// Asks Slack which conversations are unread (all of them, or just `channels`) and emits an
-/// `unread-state` event per answer, so the sidebar fills in progressively. Paced to respect
-/// Slack's rate limits; gives up quietly if rate limited.
+/// Asks Slack how many unread messages each conversation has (all of them, or just `channels`) and
+/// emits an `unread-state` event per answer, so the sidebar fills in progressively: direct messages
+/// first, then channels. Paced to respect Slack's rate limits. When Slack refuses, `unread-scan-done`
+/// carries the reason, so the UI can say so instead of silently showing nothing.
 #[tauri::command]
 async fn refresh_unread(app: AppHandle, state: State<'_, AppState>, channels: Option<Vec<String>>) -> Result<(), String> {
     let s = session(&state).await?;
     if s.scanning.swap(true, Relaxed) {
         return Ok(());
     }
-    let muted = s.mute.lock().unwrap().clone();
-    let ids: Vec<String> = channels
-        .unwrap_or_else(|| s.chans.lock().unwrap().keys().cloned().collect())
+    let mutes = s.mute.lock().unwrap().clone();
+    let chans = s.chans.lock().unwrap().clone();
+    let mut ids: Vec<(String, bool)> = channels
+        .unwrap_or_else(|| chans.keys().cloned().collect())
         .into_iter()
-        .filter(|id| !muted.contains_key(id)) // muted and mentions-only channels aren't scanned
+        .filter(|id| !matches!(mutes.get(id).map(String::as_str), Some("muted" | "mentions"))) // those only badge on live @mentions
+        .map(|id| {
+            let dm = chans.get(&id).map_or(id.starts_with('D'), |c| c.1);
+            (id, dm)
+        })
         .collect();
-    for id in ids.into_iter().take(300) {
-        match s.client.is_unread(&id).await {
-            Ok(unread) => {
-                let _ = app.emit("unread-state", json!({ "channel": id, "unread": unread }));
+    ids.sort_by_key(|(_, dm)| !*dm);
+    let (mut ok, mut first_error) = (0u32, None::<String>);
+    'scan: for (id, _) in ids.into_iter().take(300) {
+        // a rate limit isn't a failure: wait as long as Slack asks, then try this conversation once more
+        for attempt in 0..2 {
+            match s.client.unread_count(&id, &s.me).await {
+                Ok(n) => {
+                    ok += 1;
+                    let _ = app.emit("unread-state", json!({ "channel": id, "unread": n > 0, "count": n }));
+                    break;
+                }
+                Err(brisk_core::error::Error::RateLimited(secs)) if attempt == 0 => {
+                    tokio::time::sleep(std::time::Duration::from_secs(secs.clamp(1, 60))).await;
+                }
+                Err(brisk_core::error::Error::RateLimited(_)) => {
+                    first_error.get_or_insert_with(|| "Slack asked Brisk to slow down; the rest will fill in as you use it".into());
+                    break 'scan;
+                }
+                Err(e) => {
+                    let stop = matches!(&e, brisk_core::error::Error::Slack(c) if matches!(c.as_str(), "missing_scope" | "invalid_auth" | "not_authed" | "token_revoked"));
+                    first_error.get_or_insert_with(|| e.to_string());
+                    if stop {
+                        break 'scan;
+                    }
+                    break; // some other conversation-specific error: skip it
+                }
             }
-            Err(brisk_core::error::Error::RateLimited(_)) => break,
-            Err(_) => {}
         }
-        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
     }
     s.scanning.store(false, Relaxed);
+    let _ = app.emit("unread-scan-done", json!({ "ok": ok, "error": first_error }));
     Ok(())
 }
 
@@ -1064,6 +1254,10 @@ async fn download_file(app: AppHandle, state: State<'_, AppState>, url: String, 
 
 /// `--cleanup` (used by the uninstaller) does its job and exits without opening a window;
 /// `--minimized` (used by start-with-Windows) keeps the window hidden in the tray.
+fn window_flags() -> StateFlags {
+    StateFlags::SIZE | StateFlags::POSITION | StateFlags::MAXIMIZED
+}
+
 fn has_flag(args: &[String], flag: &str) -> bool {
     args.iter().skip(1).any(|a| a == flag)
 }
@@ -1079,6 +1273,8 @@ fn main() {
     tauri::Builder::default()
         // must be first: a second launch (shortcut, autostart + manual start) just shows the running one
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)))
+        // remembers window size, position and maximized state (never "hidden": a window saved as hidden would never show again)
+        .plugin(tauri_plugin_window_state::Builder::default().with_state_flags(window_flags()).build())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .manage(AppState::default())
@@ -1117,12 +1313,13 @@ fn main() {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 if window.app_handle().state::<AppState>().tray_ok.load(Relaxed) {
                     api.prevent_close();
+                    let _ = window.app_handle().save_window_state(window_flags()); // hiding isn't quitting: save now
                     let _ = window.hide();
                 }
             }
         })
         .invoke_handler(tauri::generate_handler![
-            get_autostart, set_autostart, has_tokens, save_tokens, sign_out, connect, set_muted, set_current, conversations, history,
+            realtime_status, notification_log, test_notification, open_notification_settings, user_avatars, starred, get_autostart, set_autostart, has_tokens, save_tokens, sign_out, connect, set_muted, set_current, conversations, history,
             replies, send, react, search, history_around, edit_history, get_settings, save_settings, mute_modes, set_channel_mute, unread_threads, mark_thread_read, set_viewing_thread, edit_message, delete_message, mark_read, refresh_unread, set_unread,
             user_names, emoji_list, upload, fetch_file, download_file
         ])
@@ -1160,6 +1357,22 @@ mod tests {
         assert_eq!(hit_label(&hit("D2", "U404", true, false), &chans, &users), ("Direct message".into(), true));
         assert_eq!(hit_label(&hit("G1", "mpdm-a--b-1", false, true), &chans, &users), ("a, b".into(), true));
         assert_eq!(hit_label(&hit("C7", "public-unjoined", false, false), &chans, &users), ("public-unjoined".into(), false));
+    }
+
+    #[test]
+    fn notification_log_keeps_only_the_latest_entries() {
+        let mut log = VecDeque::new();
+        for i in 0..(NOTIF_LOG_CAP + 10) {
+            push_log(&mut log, NotifLog { at: i as i64, who: "a".into(), place: "#c".into(), outcome: "Shown".into(), shown: true });
+        }
+        assert_eq!(log.len(), NOTIF_LOG_CAP);
+        assert_eq!(log.front().unwrap().at, 10, "oldest entries are dropped first");
+        assert_eq!(log.back().unwrap().at, (NOTIF_LOG_CAP + 9) as i64);
+    }
+
+    #[test]
+    fn everything_is_a_valid_mute_mode() {
+        assert!(MODES.contains(&"everything") && MODES.contains(&"mentions") && MODES.contains(&"muted"));
     }
 
     #[test]

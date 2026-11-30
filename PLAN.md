@@ -43,3 +43,13 @@ Tokens go in Windows Credential Manager (not plain files).
 ## Targets
 Cold start < 1s · idle RAM < 150 MB with 3 workspaces (Slack typically 500MB–1GB+) · 
 smooth scroll of 10k-message channel.
+
+## Round 3 (from first real-world use)
+- [x] Unread counts + highlight per conversation, scan reports failures instead of hiding them
+- [x] Sidebar organization: sections, pin, hide, drag and drop, sort, unread-only, auto-organize, starred import
+- [x] Avatars (people and bots), grouped messages, day dividers, consistent SVG icons
+- [x] Resizable sidebar/thread panels, native zoom, remembered window size and position
+- [x] Notification diagnostics: live-connection indicator + banner, test button, decision log, "every message" mode
+- [x] @mention / #channel autocomplete, correct Slack escaping of `& < >`
+- [ ] Link previews / attachments / blocks (bot messages), message-level "copy link", presence dots
+- [ ] Auto-update, code signing, committed UI regression tests
