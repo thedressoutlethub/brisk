@@ -29,6 +29,7 @@ Brisk needs Windows 10 or 11 (the WebView2 runtime comes with them; the installe
 | Drag a channel or section | Reorder and organize; drag the edge of the sidebar or thread panel to resize it |
 | `Ctrl` `+` / `-` / `0` | Zoom the whole app in, out, or back to normal |
 | `Alt` `↑` / `↓` | Previous / next conversation |
+| Right-click a message | Copy link to message, copy text, react, reply, edit, delete (selected text and links keep the normal menu) |
 | `@` or `#` in the message box | Autocomplete people and channels (they become real Slack mentions) |
 
 Closing the window keeps Brisk running in the tray so notifications still arrive. Quit it from the tray icon.
@@ -37,6 +38,11 @@ Bot and app messages show as Slack shows them: headings, fields, images, buttons
 previews. Link buttons open in your browser; buttons that call back into a bot only work inside Slack. Brisk loads images
 from Slack's own hosts automatically; an image from any other site waits for a click (or "always allow this site"), so a
 message can't make your PC contact a stranger's server on its own.
+
+Direct messages show a green dot when the person is active in Slack (hollow when away) and their status emoji. Slack's
+live presence feed isn't available to apps connected like Brisk, so Brisk asks about the people in your DM list every
+few minutes, only while its window is open; you can switch it off in Settings. Clicking a link to a Slack message opens
+it inside Brisk.
 
 Unread conversations are bold with a count (red for direct messages and @mentions). Slack doesn't share your sidebar
 sections or mute settings with other apps, so Brisk keeps its own layout (sections, pins, hidden channels, sort order)

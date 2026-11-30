@@ -11,13 +11,13 @@ const S = {
   thread: null,                    // { channel, ts, msgs: Map }
   settings: { keywords: [], dnd: { enabled: false, start: "22:00", end: "08:00", days: [0, 1, 2, 3, 4, 5, 6], allow_dms: false, snooze_until: null } },
   dnd: { active: false, snooze_until: null },
-  mute: {}, threads: [], unread: new Set(), counts: new Map(), mentions: new Map(), avatars: {}, active: {}, rt: { state: "connecting" }, pill: 0, marked: {}, lastUnreadCount: -1, lastScan: 0,
+  mute: {}, threads: [], unread: new Set(), counts: new Map(), mentions: new Map(), avatars: {}, active: {}, rt: { state: "connecting" }, pill: 0, presence: {}, status: {}, presenceOn: (() => { try { return localStorage.getItem("brisk.presence") !== "0"; } catch { return true; } })(), marked: {}, lastUnreadCount: -1, lastScan: 0,
   muted: localStorage.getItem("muted") === "1",
 };
 
 // ---------- emoji ----------
 const UNI = {};
-"+1 👍 -1 👎 thumbsup 👍 thumbsdown 👎 heart ❤️ blue_heart 💙 green_heart 💚 yellow_heart 💛 purple_heart 💜 broken_heart 💔 two_hearts 💕 joy 😂 smile 😄 grinning 😀 grin 😁 laughing 😆 sweat_smile 😅 wink 😉 blush 😊 slightly_smiling_face 🙂 upside_down_face 🙃 heart_eyes 😍 sunglasses 😎 thinking_face 🤔 relieved 😌 neutral_face 😐 expressionless 😑 roll_eyes 🙄 hugging_face 🤗 zany_face 🤪 partying_face 🥳 face_with_monocle 🧐 nerd_face 🤓 sleeping 😴 mask 😷 sob 😭 cry 😢 disappointed 😞 slightly_frowning_face 🙁 angry 😠 rage 😡 scream 😱 skull 💀 ghost 👻 see_no_evil 🙈 hear_no_evil 🙉 speak_no_evil 🙊 pray 🙏 clap 👏 raised_hands 🙌 ok_hand 👌 wave 👋 muscle 💪 point_up 👆 point_down 👇 point_left 👈 point_right 👉 raised_hand ✋ v ✌️ crossed_fingers 🤞 handshake 🤝 writing_hand ✍️ facepalm 🤦 shrug 🤷 raising_hand 🙋 eyes 👀 brain 🧠 tada 🎉 confetti_ball 🎊 fire 🔥 sparkles ✨ star ⭐ zap ⚡ boom 💥 rocket 🚀 trophy 🏆 medal 🏅 gift 🎁 100 💯 white_check_mark ✅ heavy_check_mark ✔️ x ❌ warning ⚠️ question ❓ exclamation ❗ heavy_plus_sign ➕ heavy_minus_sign ➖ arrow_up ⬆️ arrow_down ⬇️ red_circle 🔴 large_green_circle 🟢 large_yellow_circle 🟡 white_circle ⚪ ok 🆗 new 🆕 sos 🆘 bulb 💡 memo 📝 calendar 📅 package 📦 truck 🚚 dress 👗 shopping_bags 🛍️ moneybag 💰 dollar 💵 credit_card 💳 chart_with_upwards_trend 📈 chart_with_downwards_trend 📉 mag 🔍 lock 🔒 key 🔑 bell 🔔 hourglass ⏳ alarm_clock ⏰ coffee ☕ pizza 🍕 beer 🍺 sunny ☀️ rainbow 🌈 bug 🐛"
+"+1 👍 -1 👎 thumbsup 👍 thumbsdown 👎 heart ❤️ blue_heart 💙 green_heart 💚 yellow_heart 💛 purple_heart 💜 broken_heart 💔 two_hearts 💕 joy 😂 smile 😄 grinning 😀 grin 😁 laughing 😆 sweat_smile 😅 wink 😉 blush 😊 slightly_smiling_face 🙂 upside_down_face 🙃 heart_eyes 😍 sunglasses 😎 thinking_face 🤔 relieved 😌 neutral_face 😐 expressionless 😑 roll_eyes 🙄 hugging_face 🤗 zany_face 🤪 partying_face 🥳 face_with_monocle 🧐 nerd_face 🤓 sleeping 😴 mask 😷 sob 😭 cry 😢 disappointed 😞 slightly_frowning_face 🙁 angry 😠 rage 😡 scream 😱 skull 💀 ghost 👻 see_no_evil 🙈 hear_no_evil 🙉 speak_no_evil 🙊 pray 🙏 clap 👏 raised_hands 🙌 ok_hand 👌 wave 👋 muscle 💪 point_up 👆 point_down 👇 point_left 👈 point_right 👉 raised_hand ✋ v ✌️ crossed_fingers 🤞 handshake 🤝 writing_hand ✍️ facepalm 🤦 shrug 🤷 raising_hand 🙋 eyes 👀 brain 🧠 tada 🎉 confetti_ball 🎊 fire 🔥 sparkles ✨ star ⭐ zap ⚡ boom 💥 rocket 🚀 trophy 🏆 medal 🏅 gift 🎁 100 💯 white_check_mark ✅ heavy_check_mark ✔️ x ❌ warning ⚠️ question ❓ exclamation ❗ heavy_plus_sign ➕ heavy_minus_sign ➖ arrow_up ⬆️ arrow_down ⬇️ red_circle 🔴 large_green_circle 🟢 large_yellow_circle 🟡 white_circle ⚪ ok 🆗 new 🆕 sos 🆘 bulb 💡 memo 📝 calendar 📅 package 📦 truck 🚚 dress 👗 shopping_bags 🛍️ moneybag 💰 dollar 💵 credit_card 💳 chart_with_upwards_trend 📈 chart_with_downwards_trend 📉 mag 🔍 lock 🔒 key 🔑 bell 🔔 hourglass ⏳ alarm_clock ⏰ coffee ☕ pizza 🍕 beer 🍺 sunny ☀️ rainbow 🌈 bug 🐛 palm_tree 🌴 house 🏠 house_with_garden 🏡 airplane ✈️ car 🚗 bus 🚌 train 🚆 spiral_calendar_pad 🗓️ date 📆 face_with_thermometer 🤒 zzz 💤 no_entry 🚫 no_entry_sign 🚫 hamburger 🍔 sandwich 🥪 fork_and_knife 🍴 headphones 🎧 speech_balloon 💬 computer 💻 desktop_computer 🖥️ telephone_receiver 📞 iphone 📱 watch ⌚ beach_with_umbrella 🏖️ umbrella ☂️ cloud ☁️ snowflake ❄️ mountain ⛰️ books 📚 book 📖 pencil2 ✏️ construction 🚧 rotating_light 🚨 dart 🎯 microphone 🎤 video_camera 📹 tv 📺 baby 👶 dog 🐶 cat 🐱 handshake 🤝 raised_hand_with_fingers_splayed 🖐️ no_bell 🔕 do_not_disturb 🚫 stopwatch ⏱️ gear ⚙️ package 📦 scales ⚖️ lock 🔒 hospital 🏥 pill 💊 mortar_board 🎓 briefcase 💼 yum 😋 sweat 😓 tired_face 😫 smiley 😃"
   .split(" ").forEach((tok, i, a) => { if (i % 2 === 0) UNI[tok] = a[i + 1]; });
 
 const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -174,6 +174,7 @@ function msgEl(m, v, cont) {
   bar.className = "actions";
   bar.append(ibtn("smile", "Add reaction", (e) => pickEmoji(e.currentTarget, (n) => toggle(v.channel, m.ts, n))));
   if (!v.thread) bar.append(ibtn("thread", "Reply in thread", () => openThread(m)));
+  bar.append(ibtn("link", "Copy link to message", () => copyLink(v, m)));
   if (m.user === S.me.user_id) {
     if (!m.subtype) bar.append(ibtn("edit", "Edit", () => startEdit(v, m)));
     bar.append(ibtn("trash", "Delete", () => askDelete(v, m)));
@@ -562,7 +563,7 @@ async function open(c, aroundTs) {
   $("context-bar").hidden = !aroundTs;
   invoke("set_current", { channel: c.id }).catch(() => {});
   $("chan-name").textContent = (c.is_dm ? "" : "# ") + c.label;
-  drawChanMute();
+  drawChanMute(); drawChanPresence();
   $("composer").hidden = false; $("messages").textContent = "";
   drawChannels();
   await loadMore(true);
@@ -625,6 +626,14 @@ function remove(channel, ts) {
 }
 
 function onEvent(ev) {
+  if (ev.type === "user_change" && ev.user?.id) {               // a person's profile changed: picture, name, status
+    const u = ev.user, p = u.profile || {};
+    S.names[u.id] = u.real_name || p.real_name || u.name || S.names[u.id];
+    if (String(p.image_48 || "").startsWith("https://")) S.avatars[u.id] = p.image_48;
+    p.status_emoji || p.status_text ? (S.status[u.id] = { emoji: p.status_emoji || "", text: p.status_text || "" }) : delete S.status[u.id];
+    drawChannels(); drawChanPresence();
+    return;
+  }
   if (ev.type === "reaction_added" || ev.type === "reaction_removed") {
     if (ev.item?.type === "message") applyReaction(ev.item.channel, ev.item.ts, ev.reaction, ev.user, ev.type === "reaction_added");
     return;
@@ -680,8 +689,59 @@ function openExternal(url) {
 }
 document.addEventListener("click", (e) => {
   const a = e.target.closest("a[href]");
-  if (a && /^https?:/i.test(a.href)) { e.preventDefault(); openExternal(a.href); }
+  if (!a || !/^https?:/i.test(a.href)) return;
+  e.preventDefault();
+  const t = parseSlackLink(a.href);                  // a link to a message in a conversation we can open: show it here
+  if (t && S.chans.some((c) => c.id === t.channel)) jumpToMessage(t.channel, t.ts, t.threadTs);
+  else openExternal(a.href);
 });
+
+// ---------- message links: copy, and open Slack message links inside Brisk ----------
+// Same format Slack uses, so it works for anyone with access: <workspace>/archives/<channel>/p<ts without the dot>,
+// plus ?thread_ts=<parent>&cid=<channel> for a reply inside a thread. Built locally: no API call, no rate limit.
+function messageLink(channel, m) {
+  const base = String(S.me?.url || "").replace(/\/+$/, "");
+  if (!base) return null;
+  const parent = m.thread_ts && m.thread_ts !== m.ts ? `?thread_ts=${m.thread_ts}&cid=${channel}` : "";
+  return `${base}/archives/${channel}/p${m.ts.replace(".", "")}${parent}`;
+}
+function parseSlackLink(href) {
+  try {
+    const u = new URL(href), mine = S.me?.url && new URL(S.me.url).host;
+    const m = mine && u.host === mine ? u.pathname.match(/^\/archives\/([A-Z0-9]+)\/p(\d{11,})$/) : null;
+    return m ? { channel: m[1], ts: m[2].slice(0, -6) + "." + m[2].slice(-6), threadTs: u.searchParams.get("thread_ts") } : null;
+  } catch { return null; }
+}
+async function copyText(text, done = "Copied") {
+  try { await navigator.clipboard.writeText(text); }
+  catch {                                              // older WebViews: a temporary textarea
+    const t = document.createElement("textarea");
+    t.value = text; t.style.cssText = "position:fixed;opacity:0"; document.body.append(t); t.select();
+    const ok = document.execCommand("copy"); t.remove();
+    if (!ok) return toast("Couldn't copy to the clipboard");
+  }
+  toast(done);
+}
+const copyLink = (v, m) => { const l = messageLink(v.channel, m); l ? copyText(l, "Link to message copied") : toast("Couldn't build the link"); };
+
+// Right-click a message: the things you'd otherwise have to hunt for. Selected text, links and images keep the normal menu.
+function messageMenu(e, v) {
+  if (!v || window.getSelection()?.toString() || e.target.closest("a, img, textarea, input, button")) return;
+  const row = e.target.closest(".msg"), m = row && v.map.get(row.dataset.ts);
+  if (!m) return;
+  e.preventDefault();
+  const own = m.user === S.me.user_id, at = { getBoundingClientRect: () => ({ left: e.clientX, top: e.clientY, bottom: e.clientY, right: e.clientX }) };
+  showMenu(e.clientX, e.clientY, [
+    { label: "Copy link to message", fn: () => copyLink(v, m) },
+    { label: "Copy text", fn: () => copyText(plainJs(m.text || ""), "Text copied") },
+    { sep: true },
+    { label: "Add reaction…", fn: () => pickEmoji(at, (n) => toggle(v.channel, m.ts, n)) },
+    ...(v.thread ? [] : [{ label: "Reply in thread", fn: () => openThread(m) }]),
+    ...(own ? [{ sep: true }, ...(m.subtype ? [] : [{ label: "Edit", fn: () => startEdit(v, m) }]), { label: "Delete", fn: () => askDelete(v, m) }] : []),
+  ]);
+}
+$("messages").addEventListener("contextmenu", (e) => messageMenu(e, mainView()));
+$("thread-msgs").addEventListener("contextmenu", (e) => messageMenu(e, threadView()));
 
 function flash(el) {
   el.scrollIntoView({ block: "center" });
@@ -1077,7 +1137,15 @@ $("set-autostart").onchange = async (e) => {
   try { await invoke("set_autostart", { enabled: e.target.checked }); }
   catch (err) { e.target.checked = !e.target.checked; toast("Couldn't change that: " + err, 6000); }
 };
+$("set-presence").onchange = (e) => {
+  S.presenceOn = e.target.checked;
+  try { localStorage.setItem("brisk.presence", S.presenceOn ? "1" : "0"); } catch {}
+  invoke("set_presence_enabled", { enabled: S.presenceOn }).catch(() => {});
+  if (!S.presenceOn) S.presence = {}; else resetPresenceTracking();
+  drawChannels(); drawChanPresence();
+};
 async function drawGeneral() {
+  $("set-presence").checked = S.presenceOn;
   $("set-autostart").checked = !!(await invoke("get_autostart").catch(() => false));
   const v = await window.__TAURI__.app?.getVersion?.().catch(() => "");
   $("about-version").textContent = v ? "v" + v : "";
@@ -1096,6 +1164,8 @@ async function start({ fresh = false } = {}) {
   invoke("emoji_list").then((m) => { S.custom = m || {}; }).catch(() => {});   // custom emoji load in the background
   S.names = await invoke("user_names");
   S.avatars = (await invoke("user_avatars").catch(() => ({}))) || {};
+  S.status = (await invoke("user_statuses").catch(() => ({}))) || {};
+  invoke("set_presence_enabled", { enabled: S.presenceOn }).catch(() => {});
   loadLayout();                                    // this workspace's sidebar sections, order and sort
   invoke("realtime_status").then((rt) => { if (rt) { S.rt = rt; drawConn(); } }).catch(() => {});
   S.settings = (await invoke("get_settings")) || S.settings;

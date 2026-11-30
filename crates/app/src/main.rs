@@ -49,6 +49,13 @@ struct Session {
     mute_path: PathBuf,
     /// user id -> profile picture URL (public CDN links, no token needed)
     avatars: Mutex<HashMap<String, String>>,
+    /// user id -> (status emoji, status text), as of when we connected (live changes arrive as `user_change`)
+    statuses: Mutex<HashMap<String, (String, String)>>,
+    bots: HashSet<String>,
+    /// who is active right now, for the DM partners the UI asked about; and when each was last checked
+    presence: Mutex<HashMap<String, bool>>,
+    tracked: Mutex<Vec<String>>,
+    checked: Mutex<HashMap<String, std::time::Instant>>,
     /// state of the live (Socket Mode) connection, shown in the UI
     rt: Mutex<Rt>,
     /// the last notification decisions, so "why didn't I get one?" has an answer
@@ -76,6 +83,8 @@ struct AppState {
     /// what the tray shows
     unread: AtomicU32,
     dnd_active: AtomicBool,
+    /// turned off in Settings: presence is then never requested from Slack
+    presence_off: Arc<AtomicBool>,
     /// false if the tray icon couldn't be created (no taskbar yet, Explorer restarting, ...)
     tray_ok: AtomicBool,
 }
@@ -224,6 +233,48 @@ async fn user_avatars(state: State<'_, AppState>) -> Result<HashMap<String, Stri
 #[tauri::command]
 async fn starred(state: State<'_, AppState>) -> Result<Vec<String>, String> {
     session(&state).await?.client.starred_conversations().await.map_err(err)
+}
+
+// ---------- presence + status ----------
+
+const PRESENCE_EVERY: std::time::Duration = std::time::Duration::from_secs(180);
+const MAX_TRACKED: usize = 60;
+
+/// Records someone's presence; true only when it changed, so the UI is told about changes, not polls.
+fn apply_presence(map: &mut HashMap<String, bool>, id: &str, active: bool) -> bool {
+    map.insert(id.to_string(), active) != Some(active)
+}
+
+/// The people worth asking about: real Slack user ids, no duplicates, no bots, capped.
+fn normalize_tracked(ids: Vec<String>, bots: &HashSet<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    ids.into_iter()
+        .filter(|i| i.starts_with('U') || i.starts_with('W'))
+        .filter(|i| !bots.contains(i))
+        .filter(|i| seen.insert(i.clone()))
+        .take(MAX_TRACKED)
+        .collect()
+}
+
+/// Tells the backend which people the sidebar is showing (DM partners, in display order) and returns
+/// what's already known about them. Anyone new is checked within seconds.
+#[tauri::command]
+async fn track_presence(state: State<'_, AppState>, ids: Vec<String>) -> Result<HashMap<String, bool>, String> {
+    let s = session(&state).await?;
+    let list = normalize_tracked(ids, &s.bots);
+    *s.tracked.lock().unwrap() = list.clone();
+    let cache = s.presence.lock().unwrap();
+    Ok(list.iter().filter_map(|i| cache.get(i).map(|a| (i.clone(), *a))).collect())
+}
+
+#[tauri::command]
+fn set_presence_enabled(state: State<'_, AppState>, enabled: bool) {
+    state.presence_off.store(!enabled, Relaxed);
+}
+
+#[tauri::command]
+async fn user_statuses(state: State<'_, AppState>) -> Result<HashMap<String, Value>, String> {
+    Ok(session(&state).await?.statuses.lock().unwrap().iter().map(|(k, (e, t))| (k.clone(), json!({ "emoji": e, "text": t }))).collect())
 }
 
 // ---------- per-channel mute ----------
@@ -825,6 +876,16 @@ async fn connect(app: AppHandle, state: State<'_, AppState>) -> Result<Value, St
         .filter(|u| !u.deleted)
         .filter_map(|u| Some((u.id.clone(), u.profile.as_ref()?.image_48.clone().filter(|i| i.starts_with("https://"))?)))
         .collect();
+    let statuses: HashMap<String, (String, String)> = all_users
+        .iter()
+        .filter(|u| !u.deleted)
+        .filter_map(|u| {
+            let p = u.profile.as_ref()?;
+            let (e, t) = (p.status_emoji.clone().unwrap_or_default(), p.status_text.clone().unwrap_or_default());
+            (!e.is_empty() || !t.is_empty()).then(|| (u.id.clone(), (e, t)))
+        })
+        .collect();
+    let bots: HashSet<String> = all_users.iter().filter(|u| u.is_bot).map(|u| u.id.clone()).collect();
     let users: HashMap<String, String> = all_users
         .into_iter()
         .filter(|u| !u.deleted)
@@ -840,6 +901,11 @@ async fn connect(app: AppHandle, state: State<'_, AppState>) -> Result<Value, St
         current: Mutex::new(String::new()),
         scanning: AtomicBool::new(false),
         avatars: Mutex::new(avatars),
+        statuses: Mutex::new(statuses),
+        bots,
+        presence: Mutex::new(HashMap::new()),
+        tracked: Mutex::new(Vec::new()),
+        checked: Mutex::new(HashMap::new()),
         rt: Mutex::new(Rt { state: "connecting".into(), ..Default::default() }),
         notif_log: Mutex::new(VecDeque::new()),
         mute: Mutex::new(load_mutes(&mute_path)),
@@ -868,6 +934,45 @@ async fn connect(app: AppHandle, state: State<'_, AppState>) -> Result<Value, St
         })
     };
 
+    // Presence: one cheap call per DM partner, each at most every 3 minutes, paced under Slack's rate limit,
+    // and only while the window is actually on screen (nobody can see the dots otherwise).
+    let poller = {
+        let (app, session, off) = (app.clone(), session.clone(), state.presence_off.clone());
+        async_runtime::spawn(async move {
+            let visible = |app: &AppHandle| {
+                app.get_webview_window("main").is_some_and(|w| w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false))
+            };
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                if off.load(Relaxed) || !visible(&app) {
+                    continue;
+                }
+                let due: Vec<String> = {
+                    let (tracked, checked) = (session.tracked.lock().unwrap(), session.checked.lock().unwrap());
+                    tracked.iter().filter(|id| checked.get(*id).is_none_or(|at| at.elapsed() >= PRESENCE_EVERY)).cloned().collect()
+                };
+                for id in due {
+                    if off.load(Relaxed) || !visible(&app) {
+                        break;
+                    }
+                    session.checked.lock().unwrap().insert(id.clone(), std::time::Instant::now()); // before the call: errors don't retry in a storm
+                    match session.client.presence(&id).await {
+                        Ok(active) => {
+                            if apply_presence(&mut session.presence.lock().unwrap(), &id, active) {
+                                let _ = app.emit("presence-state", json!({ "user": id, "active": active }));
+                            }
+                        }
+                        Err(brisk_core::error::Error::RateLimited(_)) => {
+                            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                            break;
+                        }
+                        Err(_) => {}
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(1400)).await;
+                }
+            }
+        })
+    };
     // Realtime loop: reconnects forever. Its state is reported to the UI (and kept for Settings), and
     // failures back off 2s, 4s ... 60s instead of hammering Slack.
     let socket_client = Client::new(app_tok);
@@ -916,7 +1021,7 @@ async fn connect(app: AppHandle, state: State<'_, AppState>) -> Result<Value, St
         }
     });
 
-    state.tasks.lock().unwrap().extend([realtime, ticker]);
+    state.tasks.lock().unwrap().extend([realtime, ticker, poller]);
 
     Ok(json!({ "team": me["team"], "user": me["user"], "user_id": me["user_id"], "url": me["url"] }))
 }
@@ -963,7 +1068,7 @@ async fn conversations(state: State<'_, AppState>) -> Result<Vec<Value>, String>
                 c.name.clone().unwrap_or_else(|| "group".into())
             };
             map.insert(c.id.clone(), (label.clone(), is_dm));
-            json!({ "id": c.id, "label": label, "is_dm": is_dm, "is_private": c.is_private, "user": c.user })
+            json!({ "id": c.id, "label": label, "is_dm": is_dm, "is_private": c.is_private, "user": c.user, "bot": c.user.as_ref().is_some_and(|u| s.bots.contains(u)) })
         })
         .collect())
 }
@@ -1319,7 +1424,7 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            realtime_status, notification_log, test_notification, open_notification_settings, user_avatars, starred, get_autostart, set_autostart, has_tokens, save_tokens, sign_out, connect, set_muted, set_current, conversations, history,
+            track_presence, set_presence_enabled, user_statuses, realtime_status, notification_log, test_notification, open_notification_settings, user_avatars, starred, get_autostart, set_autostart, has_tokens, save_tokens, sign_out, connect, set_muted, set_current, conversations, history,
             replies, send, react, search, history_around, edit_history, get_settings, save_settings, mute_modes, set_channel_mute, unread_threads, mark_thread_read, set_viewing_thread, edit_message, delete_message, mark_read, refresh_unread, set_unread,
             user_names, emoji_list, upload, fetch_file, download_file
         ])
@@ -1368,6 +1473,23 @@ mod tests {
         assert_eq!(log.len(), NOTIF_LOG_CAP);
         assert_eq!(log.front().unwrap().at, 10, "oldest entries are dropped first");
         assert_eq!(log.back().unwrap().at, (NOTIF_LOG_CAP + 9) as i64);
+    }
+
+    #[test]
+    fn presence_changes_are_reported_once() {
+        let mut m = HashMap::new();
+        assert!(apply_presence(&mut m, "U1", true), "first sighting is a change");
+        assert!(!apply_presence(&mut m, "U1", true), "same answer is not");
+        assert!(apply_presence(&mut m, "U1", false), "going away is");
+    }
+
+    #[test]
+    fn tracked_people_are_filtered_deduped_and_capped() {
+        let bots: HashSet<String> = ["UBOT".to_string()].into();
+        let ids = ["U1", "U1", "UBOT", "C9", "W2", "", "U3"].map(String::from).to_vec();
+        assert_eq!(normalize_tracked(ids, &bots), ["U1", "W2", "U3"]);
+        let many: Vec<String> = (0..200).map(|i| format!("U{i}")).collect();
+        assert_eq!(normalize_tracked(many, &bots).len(), MAX_TRACKED);
     }
 
     #[test]

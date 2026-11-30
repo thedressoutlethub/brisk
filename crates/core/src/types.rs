@@ -90,6 +90,10 @@ pub struct Profile {
     pub image_48: Option<String>,
     #[serde(default)]
     pub display_name: Option<String>,
+    #[serde(default)]
+    pub status_emoji: Option<String>,
+    #[serde(default)]
+    pub status_text: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -101,6 +105,8 @@ pub struct User {
     pub real_name: Option<String>,
     #[serde(default)]
     pub deleted: bool,
+    #[serde(default)]
+    pub is_bot: bool,
     #[serde(default)]
     pub profile: Option<Profile>,
 }

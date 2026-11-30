@@ -254,6 +254,12 @@ impl Client {
         Ok(out)
     }
 
+    /// Whether a person is currently active in Slack (as opposed to away). One call per person.
+    pub async fn presence(&self, user: &str) -> Result<bool> {
+        let v = self.call("users.getPresence", json!({"user":user})).await?;
+        Ok(parse_presence(&v))
+    }
+
     /// Custom emoji: name -> image URL, or `alias:other_name`.
     pub async fn emoji_list(&self) -> Result<HashMap<String, String>> {
         let v = self.call("emoji.list", json!({})).await?;
@@ -378,6 +384,11 @@ pub fn parse_search(v: &Value) -> SearchPage {
     }
 }
 
+/// `users.getPresence` answers "active" or "away".
+pub fn parse_presence(v: &Value) -> bool {
+    v["presence"].as_str() == Some("active")
+}
+
 #[derive(Debug, Default, PartialEq)]
 pub struct UnreadInfo {
     pub count: Option<u64>,
@@ -481,6 +492,22 @@ mod tests {
         for part in ["channel=c1", "limit=25", "oldest=1.0", "latest=2.0", "inclusive=true"] {
             assert!(body.contains(part), "missing {part} in {body}");
         }
+    }
+
+    #[test]
+    fn presence_is_active_only_when_slack_says_so() {
+        assert!(parse_presence(&json!({"ok": true, "presence": "active"})));
+        assert!(!parse_presence(&json!({"ok": true, "presence": "away"})));
+        assert!(!parse_presence(&json!({"ok": true})), "unknown is not active");
+    }
+
+    #[test]
+    fn profile_status_parses() {
+        let u: User = serde_json::from_value(json!({"id": "U1", "name": "ann", "is_bot": false,
+            "profile": {"image_48": "https://x/y.png", "status_emoji": ":palm_tree:", "status_text": "On vacation"}})).unwrap();
+        let p = u.profile.unwrap();
+        assert_eq!((p.status_emoji.as_deref(), p.status_text.as_deref()), (Some(":palm_tree:"), Some("On vacation")));
+        assert!(!u.is_bot);
     }
 
     #[test]

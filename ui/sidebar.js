@@ -152,10 +152,13 @@ function rowEl(c, key) {
   el.draggable = true; el.dataset.id = c.id; el.dataset.sec = key;
   const pre = document.createElement("span");
   pre.className = "pre";
-  if (c.is_dm) pre.append(smallAvatar(c)); else if (c.is_private) pre.innerHTML = ico("lock", 13); else pre.textContent = "#";
+  if (c.is_dm) { pre.append(smallAvatar(c)); const d = presenceDot(c); if (d) pre.append(d); }
+  else if (c.is_private) pre.innerHTML = ico("lock", 13); else pre.textContent = "#";
   const cl = document.createElement("span");
   cl.className = "cl"; cl.textContent = c.label;
   el.append(pre, cl);
+  const st = c.is_dm && S.status[c.user];
+  if (st) { const s = document.createElement("span"); s.className = "st"; s.title = st.text || ""; s.innerHTML = statusEmoji(st.emoji); if (s.innerHTML) el.append(s); }
   const mark = { muted: "bell-off", everything: "bell-ring" }[mode];
   if (mark || mode === "mentions") { const m = document.createElement("span"); m.className = "mark"; m.innerHTML = mode === "mentions" ? ico("at", 13) : ico(mark, 13); m.title = MODE_LABEL[mode]; el.append(m); }
   if (unread) el.append(badgeEl(c));
@@ -245,7 +248,45 @@ function renderSidebar() {
   document.title = n ? `(${n}) Brisk` : "Brisk";
   if (n !== S.lastUnreadCount) { S.lastUnreadCount = n; invoke("set_unread", { count: n }).catch(() => {}); }
   $("org-btn").classList.toggle("on", L.unreadOnly || L.sort !== "alpha");
+  trackPresence();
 }
+
+// ---------- presence: who is online (people you have a direct message with) ----------
+// Slack's live presence feed isn't available to apps connected like Brisk, so the backend asks for each person
+// every few minutes, only while the window is visible. Unknown = no dot (never guessed); active = green; away = hollow.
+// A status emoji as HTML, or "" if we don't know that emoji (better nothing than a raw ":name:").
+const statusEmoji = (e) => { const h = e ? emojiHtml(String(e).replace(/^:|:$/g, "")) : ""; return h.startsWith(":") ? "" : h; };
+const hasPresence = (c) => S.presenceOn && c?.is_dm && c.user && !c.bot && Object.hasOwn(S.presence, c.user);
+function presenceDot(c) {
+  if (!hasPresence(c)) return null;
+  const on = S.presence[c.user], i = document.createElement("i");
+  i.className = "pd " + (on ? "on" : "off"); i.title = on ? "Active" : "Away";
+  return i;
+}
+function drawChanPresence() {
+  const c = S.chans.find((x) => x.id === S.current), box = $("chan-presence");
+  box.textContent = "";
+  if (!c?.is_dm || !c.user || c.bot) return;
+  const bits = [], st = S.status[c.user];
+  if (hasPresence(c)) bits.push(`<span class="pd inline ${S.presence[c.user] ? "on" : "off"}"></span>${S.presence[c.user] ? "Active" : "Away"}`);
+  if (st && (st.emoji || st.text)) bits.push(`${statusEmoji(st.emoji)} ${esc(st.text || "")}`.trim());
+  box.innerHTML = bits.join(' <span class="dotsep">·</span> ');
+}
+let lastTracked = "", trackTimer;
+const resetPresenceTracking = () => { lastTracked = ""; trackPresence(); };
+function trackPresence() {                         // tell the backend who the sidebar shows, in order (debounced)
+  if (!S.presenceOn) return;
+  clearTimeout(trackTimer);
+  trackTimer = setTimeout(async () => {
+    const ids = [...document.querySelectorAll("#channels .ch[data-id]")].map((r) => S.chans.find((c) => c.id === r.dataset.id)).filter((c) => c?.is_dm && c.user && !c.bot).map((c) => c.user);
+    const key = ids.join(",");
+    if (key === lastTracked) return;
+    lastTracked = key;
+    const known = await invoke("track_presence", { ids }).catch(() => null);
+    if (known && Object.keys(known).length) { Object.assign(S.presence, known); drawChannels(); drawChanPresence(); }
+  }, 800);
+}
+listen("presence-state", ({ payload: { user, active } }) => { S.presence[user] = active; drawChannels(); drawChanPresence(); });
 
 // ---------- drag and drop (rows between sections, sections in order) ----------
 const dropTargets = () => $("channels").querySelectorAll(".drop-before,.drop-after,.drop-into");

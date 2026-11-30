@@ -96,7 +96,7 @@
     <div class="split" id="split-side" title="Drag to resize (double-click to reset)"></div>
   </aside>
   <main>
-    <header id="chan-title"><span id="chan-name">Select a conversation</span><button id="chan-mute" class="ico" hidden></button></header>
+    <header id="chan-title"><div class="ct-left"><span id="chan-name">Select a conversation</span><span id="chan-presence"></span></div><button id="chan-mute" class="ico" hidden></button></header>
     <div id="banner" hidden></div>
     <div id="context-bar" hidden>Showing messages around a search result <button id="to-latest" type="button">Jump to latest</button></div>
     <div id="messages"></div>
@@ -150,6 +150,7 @@
 
     <h3>General</h3>
     <label class="check"><input type="checkbox" id="set-autostart"> Start Brisk when I sign in to Windows</label>
+    <label class="check"><input type="checkbox" id="set-presence"> Show who's online in direct messages <small class="hint">(checks Slack every few minutes while Brisk is open)</small></label>
     <div class="row"><button type="button" id="set-signout">Sign out and forget my tokens</button></div>
     <p class="hint">Brisk <span id="about-version"></span>. To remove it, use Windows Settings → Apps → Brisk. That also removes your settings, cached messages and saved sign-in.</p>
 
